@@ -22,8 +22,10 @@ import {
   buildSubscribePacket,
   decodeMqttPackets,
   extractStatusDeviceId,
+  extractTelemetryDeviceId,
   parsePublishBody,
 } from "../lib/mqttCodec";
+import { isValidDeviceId } from "../types/sensor";
 
 export {
   buildConnectPacket,
@@ -31,8 +33,45 @@ export {
   buildSubscribePacket,
   decodeMqttPackets,
   extractStatusDeviceId,
+  extractTelemetryDeviceId,
   parsePublishBody,
 };
+
+export function validateAndBindTelemetryPayload(
+  topic: string,
+  rawPayload: string
+): { ok: true; deviceId: string; payload: string } | { ok: false; reason: string } {
+  const topicDeviceId = extractTelemetryDeviceId(topic);
+  if (!topicDeviceId || !isValidDeviceId(topicDeviceId)) {
+    return { ok: false, reason: "invalid telemetry topic device_id" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    return { ok: false, reason: "invalid json" };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "payload must be a JSON object" };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (obj.device_id !== undefined) {
+    if (typeof obj.device_id !== "string" || obj.device_id !== topicDeviceId) {
+      return { ok: false, reason: "device_id mismatch" };
+    }
+  } else {
+    obj.device_id = topicDeviceId;
+  }
+
+  return {
+    ok: true,
+    deviceId: topicDeviceId,
+    payload: JSON.stringify(obj),
+  };
+}
 
 function loadEnvLocal(): Record<string, string> {
   const envPath = path.resolve(process.cwd(), ".env.local");
@@ -101,8 +140,18 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
     overrides.telemetryTopic ?? process.env.MQTT_TOPIC ?? "mine/+/telemetry";
   const statusTopic =
     overrides.statusTopic ?? process.env.MQTT_STATUS_TOPIC ?? "mine/+/status";
-  const username = overrides.username ?? process.env.MQTT_USERNAME ?? env.MQTT_USERNAME;
-  const password = overrides.password ?? process.env.MQTT_PASSWORD ?? env.MQTT_PASSWORD;
+  const username =
+    overrides.username ??
+    process.env.MQTT_BRIDGE_USERNAME ??
+    env.MQTT_BRIDGE_USERNAME ??
+    process.env.MQTT_USERNAME ??
+    env.MQTT_USERNAME;
+  const password =
+    overrides.password ??
+    process.env.MQTT_BRIDGE_PASSWORD ??
+    env.MQTT_BRIDGE_PASSWORD ??
+    process.env.MQTT_PASSWORD ??
+    env.MQTT_PASSWORD;
   const keepaliveSec = overrides.keepaliveSec ?? 30;
 
   if (!apiKey) {
@@ -190,6 +239,10 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
 
           const statusDeviceId = extractStatusDeviceId(msg.topic);
           if (statusDeviceId) {
+            if (!isValidDeviceId(statusDeviceId)) {
+              console.warn(`[MQTT LWT ${msg.topic}] rejected invalid device_id "${statusDeviceId}"`);
+              continue;
+            }
             const state = msg.payload.trim().toLowerCase();
             if (state === "offline" || state === "online") {
               console.log(`[MQTT LWT ${msg.topic}] ${statusDeviceId} -> ${state}`);
@@ -206,8 +259,14 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
             continue;
           }
 
+          const bound = validateAndBindTelemetryPayload(msg.topic, msg.payload);
+          if (!bound.ok) {
+            console.warn(`[MQTT ${msg.topic}] dropped telemetry (${bound.reason})`);
+            continue;
+          }
+
           console.log(`[MQTT ${msg.topic}] forwarding batch`);
-          void postJson(ingestUrl, resolvedApiKey, msg.payload);
+          void postJson(ingestUrl, resolvedApiKey, bound.payload);
         }
       }
     });

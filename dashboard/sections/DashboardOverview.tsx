@@ -41,7 +41,7 @@ export function DashboardOverview() {
   const [deviceOverrides, setDeviceOverrides] = useState<DeviceThresholdOverrides>({});
   const [acks, setAcks] = useState<AlarmAckMap>({});
   const [alarmStarts, setAlarmStarts] = useState<Record<string, string>>({});
-  const [latest, setLatest] = useState<Partial<Record<SensorType, SensorReading>>>({});
+  const [latest, setLatest] = useState<Record<string, SensorReading>>({});
   const [history, setHistory] = useState<Record<SensorType, SensorReading[]>>({});
   const [recentReadings, setRecentReadings] = useState<SensorReading[]>([]);
   const [streamState, setStreamState] = useState<StreamState>("connecting");
@@ -63,9 +63,11 @@ export function DashboardOverview() {
 
       if (latestRes.ok) {
         const { latest: latestList } = await latestRes.json();
-        const byType: Partial<Record<SensorType, SensorReading>> = {};
-        for (const r of latestList as SensorReading[]) byType[r.sensorType] = r;
-        setLatest(byType);
+        const byKey: Record<string, SensorReading> = {};
+        for (const r of latestList as SensorReading[]) {
+          byKey[`${r.deviceId}:${r.sensorType}`] = r;
+        }
+        setLatest(byKey);
       }
 
       if (fleetRes.ok) {
@@ -160,7 +162,9 @@ export function DashboardOverview() {
 
           setLatest((prev) => {
             const copy = { ...prev };
-            for (const r of packet.readings) copy[r.sensorType] = r;
+            for (const r of packet.readings) {
+              copy[`${r.deviceId}:${r.sensorType}`] = r;
+            }
             return copy;
           });
 
@@ -244,9 +248,32 @@ export function DashboardOverview() {
     return {};
   }
 
+  const latestValues = useMemo(() => Object.values(latest), [latest]);
+
+  const latestBySensor = useMemo(() => {
+    const byType: Partial<Record<SensorType, SensorReading>> = {};
+    for (const r of latestValues) {
+      const existing = byType[r.sensorType];
+      if (!existing) {
+        byType[r.sensorType] = r;
+        continue;
+      }
+      if (r.alarm !== existing.alarm) {
+        if (r.alarm) byType[r.sensorType] = r;
+        continue;
+      }
+      const rTs = Date.parse(r.timestamp);
+      const exTs = Date.parse(existing.timestamp);
+      if (rTs > exTs || (rTs === exTs && r.id > existing.id)) {
+        byType[r.sensorType] = r;
+      }
+    }
+    return byType;
+  }, [latestValues]);
+
   const visibleSensorTypes = useMemo(() => {
     const seen = new Set<string>([
-      ...Object.keys(latest),
+      ...latestValues.map((r) => r.sensorType),
       ...Object.keys(history).filter((k) => (history[k]?.length ?? 0) > 0),
     ]);
 
@@ -262,11 +289,8 @@ export function DashboardOverview() {
       .filter((t) => !CORE_SENSOR_TYPES.includes(t))
       .sort();
     return [...CORE_SENSOR_TYPES, ...extras];
-  }, [latest, history, selectedDeviceId]);
+  }, [latestValues, history, selectedDeviceId]);
 
-  const latestValues = Object.values(latest).filter(
-    (r): r is SensorReading => Boolean(r)
-  );
   const activeAlarms = latestValues.filter((r) => r.alarm);
   const { unacknowledgedAlarms, acknowledgedAlarms } = useMemo(() => {
     const unacked: SensorReading[] = [];
@@ -337,7 +361,7 @@ export function DashboardOverview() {
 
       <section className="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {visibleSensorTypes.map((type) => {
-          const reading = latest[type];
+          const reading = latestBySensor[type];
           const devRule = reading ? deviceOverrides[reading.deviceId]?.[type] : undefined;
           const thresholdRule = devRule ?? effectiveThresholds[type];
           return (
@@ -390,7 +414,7 @@ export function DashboardOverview() {
         events={events}
         recentReadings={recentReadings}
         sensorTypes={visibleSensorTypes}
-        latestBySensor={latest}
+        latestBySensor={latestBySensor}
         devices={devices}
         thresholds={thresholds}
         deviceOverrides={deviceOverrides}

@@ -1,8 +1,15 @@
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import type { NextRequest } from "next/server";
 
 const SESSION_COOKIE = "mom_session";
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hour shift-length session
+const COMPARE_KEY = randomBytes(32);
+
+export function constantTimeEqual(a: string, b: string): boolean {
+  const macA = createHmac("sha256", COMPARE_KEY).update(a).digest();
+  const macB = createHmac("sha256", COMPARE_KEY).update(b).digest();
+  return timingSafeEqual(macA, macB);
+}
 
 function getSessionSecret(): string {
   const secret = process.env.SESSION_SECRET;
@@ -25,14 +32,13 @@ export function createSessionToken(): string {
 
 export function verifySessionToken(token: string | undefined): boolean {
   if (!token) return false;
-  const [expiryStr, signature] = token.split(".");
-  if (!expiryStr || !signature) return false;
+  const parts = token.split(".");
+  if (parts.length !== 2) return false;
+  const [expiryStr, signature] = parts;
+  if (!expiryStr || !signature || !/^\d+$/.test(expiryStr)) return false;
 
   const expected = sign(expiryStr);
-  const sigBuf = Buffer.from(signature);
-  const expectedBuf = Buffer.from(expected);
-  if (sigBuf.length !== expectedBuf.length) return false;
-  if (!timingSafeEqual(sigBuf, expectedBuf)) return false;
+  if (!constantTimeEqual(signature, expected)) return false;
 
   const expiry = Number(expiryStr);
   return Number.isFinite(expiry) && Date.now() < expiry;
@@ -50,16 +56,13 @@ export function isDashboardRequestAuthenticated(req: NextRequest): boolean {
 export { SESSION_COOKIE, SESSION_TTL_MS };
 
 /**
- * Constant-time API key check for device ingest requests. A plain `===`
- * comparison leaks timing information about how many leading characters
- * matched, which matters for a credential like this even in a demo.
+ * Constant-time API key check for device ingest requests. Comparing HMAC
+ * digests of fixed length prevents leaking both character prefix and length
+ * timing information.
  */
 export function isValidApiKey(providedKey: string | null): boolean {
-  const expected = process.env.INGEST_API_KEY;
+  const expected = process.env.INGEST_API_KEY?.trim();
   if (!expected || !providedKey) return false;
 
-  const a = Buffer.from(providedKey);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
+  return constantTimeEqual(providedKey, expected);
 }

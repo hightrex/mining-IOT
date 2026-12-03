@@ -4,6 +4,7 @@ import fs from "fs";
 import {
   getDefaultThresholds,
   getSensorMeta,
+  isValidDeviceId,
   normalizeThresholdRuleMap,
   normalizeThresholds,
   type AlarmAckMap,
@@ -152,9 +153,9 @@ export function getDeviceThresholdOverrides(): DeviceThresholdOverrides {
   if (!row) return {};
   try {
     const parsed = JSON.parse(row.value) as Record<string, unknown>;
-    const clean: DeviceThresholdOverrides = {};
+    const clean: DeviceThresholdOverrides = Object.create(null) as DeviceThresholdOverrides;
     for (const [deviceId, rawRules] of Object.entries(parsed)) {
-      if (!deviceId.trim()) continue;
+      if (!isValidDeviceId(deviceId)) continue;
       const normalized = normalizeThresholdRuleMap(rawRules);
       if (Object.keys(normalized).length > 0) {
         clean[deviceId] = normalized;
@@ -170,7 +171,9 @@ export function getThresholds(deviceId?: string): ThresholdConfig {
   const global = getGlobalThresholds();
   if (!deviceId) return global;
   const overrides = getDeviceThresholdOverrides();
-  const devRules = overrides[deviceId];
+  const devRules = Object.prototype.hasOwnProperty.call(overrides, deviceId)
+    ? overrides[deviceId]
+    : undefined;
   return devRules ? { ...global, ...devRules } : global;
 }
 
@@ -247,7 +250,7 @@ export function updateThresholds(
 
 export function clearDeviceThresholds(deviceId: string): ThresholdConfig {
   const overrides = getDeviceThresholdOverrides();
-  if (overrides[deviceId]) {
+  if (Object.prototype.hasOwnProperty.call(overrides, deviceId)) {
     delete overrides[deviceId];
     db.prepare(
       `INSERT INTO settings (key, value) VALUES ('device_thresholds', ?)
@@ -631,11 +634,12 @@ export function getLatestReadings(deviceId?: string): SensorReading[] {
     .prepare(
       `SELECT r.* FROM readings r
        INNER JOIN (
-         SELECT sensor_type, MAX(id) AS max_id
+         SELECT device_id, sensor_type, MAX(id) AS max_id
          FROM readings
-         GROUP BY sensor_type
+         GROUP BY device_id, sensor_type
        ) latest
-       ON r.sensor_type = latest.sensor_type AND r.id = latest.max_id`
+       ON r.id = latest.max_id
+       ORDER BY r.device_id ASC, r.sensor_type ASC`
     )
     .all() as any[];
   return rows.map(rowToReading);

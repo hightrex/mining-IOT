@@ -7,7 +7,7 @@ import {
   getRecentReadings,
   getSensorTypes,
 } from "@/lib/db";
-import { isValidSensorType } from "@/types/sensor";
+import { isValidDeviceId, isValidSensorType } from "@/types/sensor";
 
 const WINDOW_MS: Record<string, number> = {
   "15m": 15 * 60 * 1000,
@@ -36,7 +36,11 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  const deviceId = req.nextUrl.searchParams.get("deviceId") || undefined;
+  const rawDeviceId = req.nextUrl.searchParams.get("deviceId");
+  const deviceId = rawDeviceId ? rawDeviceId.trim() : undefined;
+  if (deviceId && !isValidDeviceId(deviceId)) {
+    return NextResponse.json({ error: "invalid deviceId" }, { status: 400 });
+  }
   const sensorParam = req.nextUrl.searchParams.get("sensor");
   const limitParam = Number(req.nextUrl.searchParams.get("limit") ?? 60);
   const limit = Number.isFinite(limitParam) ? Math.min(Math.max(1, limitParam), 500) : 60;

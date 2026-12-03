@@ -555,8 +555,9 @@ size_t buildTelemetryJson(char* outBuf, size_t outSize) {
                   rawTemp >= -40.0f && rawTemp <= 80.0f &&
                   rawHum >= 0.0f && rawHum <= 100.0f;
 
-  float temperature = rawTemp;
-  float humidity = rawHum;
+  float temperature = 0.0f;
+  float humidity = 0.0f;
+  bool dhtValid = false;
   if (dhtRawOk) {
     dhtTempBuf[dhtWriteIdx] = rawTemp;
     dhtHumBuf[dhtWriteIdx] = rawHum;
@@ -569,9 +570,12 @@ size_t buildTelemetryJson(char* outBuf, size_t outSize) {
     } else if (dhtValidSamples == 2) {
       temperature = (dhtTempBuf[0] + dhtTempBuf[1]) * 0.5f;
       humidity    = (dhtHumBuf[0] + dhtHumBuf[1]) * 0.5f;
+    } else {
+      temperature = rawTemp;
+      humidity = rawHum;
     }
+    dhtValid = true;
   }
-  bool dhtValid = dhtValidSamples > 0;
 
   noInterrupts();
   uint32_t edgeCount = vibrationEdgeCount;

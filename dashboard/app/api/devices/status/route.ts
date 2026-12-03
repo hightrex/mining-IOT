@@ -4,9 +4,10 @@ import { isValidApiKey } from "@/lib/auth";
 import { dispatchExternalAlerts } from "@/lib/alerts";
 import { markDeviceLinkState } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
+import { isValidDeviceId } from "@/types/sensor";
 
 const statusSchema = z.object({
-  device_id: z.string().min(1).max(64),
+  device_id: z.string().refine(isValidDeviceId, "invalid device_id"),
   status: z.enum(["online", "offline"]),
   reason: z.string().max(128).optional(),
 });

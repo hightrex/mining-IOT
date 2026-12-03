@@ -143,11 +143,24 @@ export function parsePublishBody(
   return { topic, payload, packetId };
 }
 
-export function extractStatusDeviceId(topic: string): string | null {
-  // Matches "<prefix>/<deviceId>/status" (default: "mine/<deviceId>/status")
-  const parts = topic.split("/").filter(Boolean);
-  if (parts.length >= 3 && parts[parts.length - 1] === "status") {
+function extractDeviceIdBySuffix(topic: string, suffix: string): string | null {
+  if (!topic || topic.includes("+") || topic.includes("#") || topic.includes("\0")) {
+    return null;
+  }
+  const parts = topic.split("/");
+  if (parts.some((p) => p.length === 0)) return null;
+  if (parts.length >= 3 && parts[parts.length - 1] === suffix) {
     return parts[parts.length - 2] ?? null;
   }
   return null;
+}
+
+export function extractStatusDeviceId(topic: string): string | null {
+  // Matches "<prefix>/<deviceId>/status" (default: "mine/<deviceId>/status")
+  return extractDeviceIdBySuffix(topic, "status");
+}
+
+export function extractTelemetryDeviceId(topic: string): string | null {
+  // Matches "<prefix>/<deviceId>/telemetry" (default: "mine/<deviceId>/telemetry")
+  return extractDeviceIdBySuffix(topic, "telemetry");
 }

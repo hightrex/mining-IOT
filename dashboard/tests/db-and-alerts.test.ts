@@ -6,7 +6,9 @@ import path from "node:path";
 import {
   getWarningThreshold,
   isPreAlarmWarning,
+  isValidDeviceId,
   isValidSensorType,
+  isValidUnit,
   normalizeThresholds,
 } from "../types/sensor";
 
@@ -14,6 +16,7 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mine-sensor-test-"));
 const tempDbPath = path.join(tempDir, "test-readings.db");
 process.env.DATABASE_PATH = tempDbPath;
 
+const authMod = require("../lib/auth") as typeof import("../lib/auth");
 const dbMod = require("../lib/db") as typeof import("../lib/db");
 const {
   acknowledgeAlarms,
@@ -24,6 +27,7 @@ const {
   getGlobalThresholds,
   getHistory,
   getLatestAlarmTriggerTimes,
+  getLatestReadings,
   getThresholds,
   ingestBatch,
   markDeviceLinkState,
@@ -298,4 +302,84 @@ test("time-window history downsamples long runs while preserving alarms and prun
 
   const allLeft = getHistory("temperature", 500, "node-win", new Date(nowMs - 90 * 24 * 60 * 60 * 1000).toISOString());
   assert.equal(allLeft.some((r) => r.timestamp === oldIso), false);
+});
+
+test("isValidDeviceId and isValidUnit reject reserved names, wildcards, and formula injections", () => {
+  assert.equal(isValidDeviceId("esp32-mine-01"), true);
+  assert.equal(isValidDeviceId("sim_node_2"), true);
+  assert.equal(isValidDeviceId("global"), false);
+  assert.equal(isValidDeviceId("ALL"), false);
+  assert.equal(isValidDeviceId("system"), false);
+  assert.equal(isValidDeviceId("time"), false);
+  assert.equal(isValidDeviceId("__proto__"), false);
+  assert.equal(isValidDeviceId("constructor"), false);
+  assert.equal(isValidDeviceId("mine/+/config"), false);
+  assert.equal(isValidDeviceId("node#1"), false);
+  assert.equal(isValidDeviceId("=CMD()"), false);
+
+  assert.equal(isValidUnit("C"), true);
+  assert.equal(isValidUnit("%"), true);
+  assert.equal(isValidUnit("hPa"), true);
+  assert.equal(isValidUnit("°C"), true);
+  assert.equal(isValidUnit("=1+1"), false);
+  assert.equal(isValidUnit("+cmd"), false);
+  assert.equal(isValidUnit("C\r\n"), false);
+});
+
+test("getLatestReadings returns per-device latest readings so one node never masks another's alarm", () => {
+  updateThresholds({
+    temperature: { enabled: true, op: "gte", value: 45, hysteresis: 0, debounceCount: 1 },
+  });
+
+  ingestBatch({
+    deviceId: "fleet-alpha",
+    items: [{ sensorType: "temperature", value: 52, unit: "C" }],
+  });
+  ingestBatch({
+    deviceId: "fleet-beta",
+    items: [{ sensorType: "temperature", value: 24, unit: "C" }],
+  });
+
+  const latestAll = getLatestReadings();
+  const alphaTemp = latestAll.find(
+    (r) => r.deviceId === "fleet-alpha" && r.sensorType === "temperature"
+  );
+  const betaTemp = latestAll.find(
+    (r) => r.deviceId === "fleet-beta" && r.sensorType === "temperature"
+  );
+
+  assert.ok(alphaTemp);
+  assert.ok(betaTemp);
+  assert.equal(alphaTemp.alarm, true);
+  assert.equal(betaTemp.alarm, false);
+});
+
+test("auth helpers fail closed when credentials unset and reject malformed tokens", () => {
+  const prevSecret = process.env.SESSION_SECRET;
+  const prevKey = process.env.INGEST_API_KEY;
+  process.env.SESSION_SECRET = "test-session-secret";
+
+  try {
+    delete process.env.INGEST_API_KEY;
+    assert.equal(authMod.isValidApiKey(""), false);
+    assert.equal(authMod.isValidApiKey("anything"), false);
+
+    process.env.INGEST_API_KEY = "super-secret-ingest-key";
+    assert.equal(authMod.isValidApiKey("super-secret-ingest-key"), true);
+    assert.equal(authMod.isValidApiKey("super-secret-ingest-ke"), false);
+
+    const token = authMod.createSessionToken();
+    assert.equal(authMod.verifySessionToken(token), true);
+    assert.equal(authMod.verifySessionToken(`${token}.extra`), false);
+
+    const [, sig] = token.split(".");
+    assert.equal(authMod.verifySessionToken(`notanumber.${sig}`), false);
+    assert.equal(authMod.constantTimeEqual("abc", "abc"), true);
+    assert.equal(authMod.constantTimeEqual("abc", "abcd"), false);
+  } finally {
+    if (prevSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = prevSecret;
+    if (prevKey === undefined) delete process.env.INGEST_API_KEY;
+    else process.env.INGEST_API_KEY = prevKey;
+  }
 });

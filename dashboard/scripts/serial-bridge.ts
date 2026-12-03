@@ -15,7 +15,9 @@ import { execFileSync } from "child_process";
 import fs from "fs";
 import path from "path";
 import {
+  isValidDeviceId,
   isValidSensorType,
+  isValidUnit,
   type IngestPayload,
   type IngestReadingItem,
 } from "../types/sensor";
@@ -70,7 +72,7 @@ function parseJsonSerialLine(
         typeof item.value !== "number" ||
         !Number.isFinite(item.value) ||
         typeof item.unit !== "string" ||
-        !item.unit
+        !isValidUnit(item.unit)
       ) {
         continue;
       }
@@ -86,11 +88,13 @@ function parseJsonSerialLine(
 
     if (readings.length === 0) return null;
 
+    const candidateDeviceId =
+      typeof raw.device_id === "string" ? raw.device_id.trim() : "";
+
     return {
-      device_id:
-        typeof raw.device_id === "string" && raw.device_id.trim()
-          ? raw.device_id.trim()
-          : defaultDeviceId,
+      device_id: isValidDeviceId(candidateDeviceId)
+        ? candidateDeviceId
+        : defaultDeviceId,
       label: typeof raw.label === "string" ? raw.label : undefined,
       power_mode: "usb",
       uptime_s: typeof raw.uptime_s === "number" ? raw.uptime_s : undefined,

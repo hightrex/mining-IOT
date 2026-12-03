@@ -64,14 +64,18 @@ Open `http://localhost:3000` and sign in with `DASHBOARD_USER` / `DASHBOARD_PASS
 
 ### Option B — Recommended Production Path (ESP32 MQTT + Mosquitto + Bridge)
 
-1. Start Mosquitto on your host (ensure LAN clients can connect on port `1883`):
+1. Start Mosquitto on your host (ensure LAN clients can connect on port `1883` with authentication and ACLs enabled):
    ```bash
-   # /etc/mosquitto/conf.d/lan.conf:
-   # listener 1883 0.0.0.0
-   # allow_anonymous true   # (or configure password_file + MQTT_USER/MQTT_PASS)
+   # Create password file for dashboard, mqtt-bridge, and each ESP32 <device_id>
+   sudo mosquitto_passwd -c -b /etc/mosquitto/passwd dashboard "<dashboard-mqtt-pass>"
+   sudo mosquitto_passwd -b /etc/mosquitto/passwd mqtt-bridge "<bridge-mqtt-pass>"
+   sudo mosquitto_passwd -b /etc/mosquitto/passwd esp32-mine-01 "<node-mqtt-pass>"
+
+   # Copy mosquitto/mosquitto.conf and mosquitto/acl (adjusting paths to /etc/mosquitto/)
    sudo systemctl enable --now mosquitto
    sudo firewall-cmd --add-port=1883/tcp --permanent && sudo firewall-cmd --reload
    ```
+   Ensure `MQTT_USERNAME`/`MQTT_PASSWORD` (for `dashboard`), `MQTT_BRIDGE_USERNAME`/`MQTT_BRIDGE_PASSWORD` (for `mqtt-bridge`) in `dashboard/.env.local`, and `MQTT_USER`/`MQTT_PASS` in `firmware/secrets.h` match the generated accounts.
 2. Flash `firmware/mine_sensor_mqtt/mine_sensor_mqtt.ino` to your ESP32 (`./firmware/flash.sh upload mqtt`, or via Arduino IDE).
 3. Terminal 1 — start the dashboard (`npm run dev` or production `npm run build && npm start`):
    ```bash
@@ -149,19 +153,26 @@ npm run db:reset             # Clear all readings, devices, and events
 
 The repository includes [compose.yml](../compose.yml), [dashboard/Containerfile](../dashboard/Containerfile), and [mosquitto/mosquitto.conf](../mosquitto/mosquitto.conf) to run **Mosquitto + Next.js Dashboard + MQTT Bridge** together with persistent volumes (`mosquitto_data` and `dashboard_data`).
 
-1. Ensure `dashboard/.env.local` exists (copied from `dashboard/.env.example`).
-2. Start the full stack on Fedora using `podman compose` (or `podman-compose` / `docker compose`):
+1. Ensure `dashboard/.env.local` exists (copied from `dashboard/.env.example`) with `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_BRIDGE_USERNAME`, and `MQTT_BRIDGE_PASSWORD` set.
+2. Generate `mosquitto/passwd` (mounted read-only by `compose.yml` alongside `mosquitto/acl`):
+   ```bash
+   mosquitto_passwd -c -b mosquitto/passwd dashboard "<dashboard-mqtt-pass>"
+   mosquitto_passwd -b mosquitto/passwd mqtt-bridge "<bridge-mqtt-pass>"
+   mosquitto_passwd -b mosquitto/passwd esp32-mine-01 "<node-mqtt-pass>"
+   ```
+   *(If `mosquitto_passwd` isn't installed on the host, you can run `podman run --rm -v ./mosquitto:/m:Z docker.io/library/eclipse-mosquitto:2 mosquitto_passwd -c -b /m/passwd dashboard "<pass>"`.)*
+3. Start the full stack on Fedora using `podman compose` (or `podman-compose` / `docker compose`):
    ```bash
    podman-compose -f compose.yml up -d --build
    # or with Podman 5's compose plugin / Docker:
    # podman compose -f compose.yml up -d --build
    ```
-3. Open Fedora's firewall ports if ESP32 nodes connect from your LAN:
+4. Open Fedora's firewall ports if ESP32 nodes connect from your LAN:
    ```bash
    sudo firewall-cmd --add-port=1883/tcp --add-port=3000/tcp --permanent
    sudo firewall-cmd --reload
    ```
-4. Useful commands:
+5. Useful commands:
    ```bash
    podman-compose -f compose.yml ps
    podman-compose -f compose.yml logs -f mqtt-bridge dashboard

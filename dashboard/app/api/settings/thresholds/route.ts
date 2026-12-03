@@ -10,7 +10,7 @@ import {
 } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
 import { publishThresholdConfigs } from "@/lib/mqttPublisher";
-import { isValidSensorType } from "@/types/sensor";
+import { isValidDeviceId, isValidSensorType } from "@/types/sensor";
 
 const ruleSchema = z.object({
   enabled: z.boolean(),
@@ -36,7 +36,11 @@ const dynamicThresholdSchema = z
 
 const scopedThresholdSchema = z
   .object({
-    scope: z.string().min(1).max(64).default("global"),
+    scope: z
+      .string()
+      .trim()
+      .default("global")
+      .refine((s) => s === "global" || isValidDeviceId(s), "invalid scope"),
     clearOverride: z.boolean().optional(),
     thresholds: dynamicThresholdSchema.optional(),
   })
@@ -58,7 +62,11 @@ export async function GET(req: NextRequest) {
   if (!authed) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
-  const deviceId = req.nextUrl.searchParams.get("deviceId") || undefined;
+  const rawDeviceId = req.nextUrl.searchParams.get("deviceId");
+  const deviceId = rawDeviceId ? rawDeviceId.trim() : undefined;
+  if (deviceId && !isValidDeviceId(deviceId)) {
+    return NextResponse.json({ error: "invalid deviceId" }, { status: 400 });
+  }
   return NextResponse.json({
     thresholds: getThresholds(deviceId),
     globalThresholds: getGlobalThresholds(),

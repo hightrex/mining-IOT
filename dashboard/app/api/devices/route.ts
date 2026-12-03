@@ -9,16 +9,21 @@ import {
   getLatestAlarmTriggerTimes,
 } from "@/lib/db";
 import { ensureOfflineMonitorStarted, runOfflineSweep } from "@/lib/offlineMonitor";
+import { isValidDeviceId } from "@/types/sensor";
 
 export async function GET(req: NextRequest) {
   if (!isDashboardRequestAuthenticated(req)) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
+  const rawDeviceId = req.nextUrl.searchParams.get("deviceId");
+  const deviceId = rawDeviceId ? rawDeviceId.trim() : undefined;
+  if (deviceId && !isValidDeviceId(deviceId)) {
+    return NextResponse.json({ error: "invalid deviceId" }, { status: 400 });
+  }
+
   ensureOfflineMonitorStarted();
   runOfflineSweep();
-
-  const deviceId = req.nextUrl.searchParams.get("deviceId") || undefined;
 
   return NextResponse.json({
     devices: getDevices(),

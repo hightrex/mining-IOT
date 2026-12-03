@@ -10,11 +10,12 @@ dashboard/build/
 
 # Database
 dashboard/data/*.db
-dashboard/data/*.db-journal
+dashboard/data/*.db-*
 
 # Secrets
 firmware/secrets.h
 firmware/*/secrets.h
+mosquitto/passwd
 *.env
 .env.local
 .env.*.local

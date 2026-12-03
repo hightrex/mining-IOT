@@ -7,7 +7,9 @@ import {
   buildSubscribePacket,
   decodeMqttPackets,
   extractStatusDeviceId,
+  extractTelemetryDeviceId,
   parsePublishBody,
+  validateAndBindTelemetryPayload,
 } from "../scripts/mqtt-bridge";
 import {
   buildThresholdConfigMessages,
@@ -78,10 +80,61 @@ test("decodeMqttPackets handles fragmented TCP chunks and multi-packet frames", 
   assert.deepEqual(parsed, { topic, payload, packetId: 99 });
 });
 
-test("extractStatusDeviceId matches status topics only", () => {
+test("extractStatusDeviceId and extractTelemetryDeviceId enforce strict topic segments", () => {
   assert.equal(extractStatusDeviceId("mine/esp32-mine-01/status"), "esp32-mine-01");
   assert.equal(extractStatusDeviceId("mine/esp32-mine-01/telemetry"), null);
+  assert.equal(extractStatusDeviceId("mine//status"), null);
+  assert.equal(extractStatusDeviceId("mine/+/status"), null);
   assert.equal(extractStatusDeviceId("status"), null);
+
+  assert.equal(extractTelemetryDeviceId("mine/esp32-mine-01/telemetry"), "esp32-mine-01");
+  assert.equal(extractTelemetryDeviceId("mine//telemetry"), null);
+  assert.equal(extractTelemetryDeviceId("mine/#/telemetry"), null);
+  assert.equal(extractTelemetryDeviceId("mine/esp32-mine-01/status"), null);
+});
+
+test("validateAndBindTelemetryPayload binds topic device_id and rejects spoofed payloads", () => {
+  const matching = validateAndBindTelemetryPayload(
+    "mine/esp32-01/telemetry",
+    JSON.stringify({
+      device_id: "esp32-01",
+      readings: [{ sensor_type: "temperature", value: 26.5, unit: "C" }],
+    })
+  );
+  assert.equal(matching.ok, true);
+  if (matching.ok) {
+    assert.equal(matching.deviceId, "esp32-01");
+    assert.equal(JSON.parse(matching.payload).device_id, "esp32-01");
+  }
+
+  const omitted = validateAndBindTelemetryPayload(
+    "mine/esp32-02/telemetry",
+    JSON.stringify({
+      readings: [{ sensor_type: "temperature", value: 25.0, unit: "C" }],
+    })
+  );
+  assert.equal(omitted.ok, true);
+  if (omitted.ok) {
+    assert.equal(JSON.parse(omitted.payload).device_id, "esp32-02");
+  }
+
+  const spoofed = validateAndBindTelemetryPayload(
+    "mine/esp32-01/telemetry",
+    JSON.stringify({
+      device_id: "esp32-victim",
+      readings: [{ sensor_type: "temperature", value: 99, unit: "C" }],
+    })
+  );
+  assert.equal(spoofed.ok, false);
+
+  const reserved = validateAndBindTelemetryPayload(
+    "mine/__proto__/telemetry",
+    JSON.stringify({ readings: [{ sensor_type: "temperature", value: 20, unit: "C" }] })
+  );
+  assert.equal(reserved.ok, false);
+
+  const badJson = validateAndBindTelemetryPayload("mine/esp32-01/telemetry", "{bad");
+  assert.equal(badJson.ok, false);
 });
 
 test("buildThresholdConfigMessages and publishRetainedMessages deliver retained MQTT config", async () => {

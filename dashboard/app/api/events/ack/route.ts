@@ -2,17 +2,27 @@ import { NextRequest, NextResponse } from "next/server";
 import { isDashboardRequestAuthenticated } from "@/lib/auth";
 import { acknowledgeAlarms } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
+import { isValidDeviceId } from "@/types/sensor";
 
 export async function POST(req: NextRequest) {
   if (!isDashboardRequestAuthenticated(req)) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  const body = (await req.json().catch(() => ({}))) as { deviceId?: string };
-  const deviceId =
-    typeof body.deviceId === "string" && body.deviceId.trim()
-      ? body.deviceId.trim()
-      : "all";
+  const body = (await req.json().catch(() => ({}))) as { deviceId?: unknown };
+  let deviceId = "all";
+  if (body.deviceId !== undefined) {
+    if (typeof body.deviceId !== "string") {
+      return NextResponse.json({ error: "invalid deviceId" }, { status: 400 });
+    }
+    const trimmed = body.deviceId.trim();
+    if (trimmed && trimmed !== "all" && !isValidDeviceId(trimmed)) {
+      return NextResponse.json({ error: "invalid deviceId" }, { status: 400 });
+    }
+    if (trimmed) {
+      deviceId = trimmed;
+    }
+  }
 
   const { event, acks } = acknowledgeAlarms(deviceId);
 

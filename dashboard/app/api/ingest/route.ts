@@ -5,18 +5,28 @@ import { dispatchExternalAlerts } from "@/lib/alerts";
 import { ingestBatch } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
 import { ensureOfflineMonitorStarted } from "@/lib/offlineMonitor";
-import { SENSOR_TYPE_REGEX } from "@/types/sensor";
+import {
+  isValidDeviceId,
+  isValidUnit,
+  SENSOR_TYPE_REGEX,
+} from "@/types/sensor";
 
 const sensorTypeSchema = z
   .string()
   .regex(SENSOR_TYPE_REGEX, "sensor_type must be 2-32 lowercase alphanumeric/underscore chars");
+const deviceIdSchema = z
+  .string()
+  .refine(isValidDeviceId, "invalid device_id");
+const unitSchema = z
+  .string()
+  .refine(isValidUnit, "invalid unit");
 const powerModeEnum = z.enum(["usb", "mains", "battery", "deep_sleep"]);
 
 const readingItemSchema = z.object({
   sensor_type: sensorTypeSchema,
   value: z.number().finite(),
   raw_value: z.number().finite().optional(),
-  unit: z.string().min(1).max(16),
+  unit: unitSchema,
   alarm: z.boolean().optional(),
   recorded_at: z.string().max(64).optional(),
 });
@@ -24,7 +34,7 @@ const readingItemSchema = z.object({
 // Accepts both legacy single-reading POSTs and low-latency batched payloads.
 const ingestSchema = z.union([
   z.object({
-    device_id: z.string().min(1).max(64),
+    device_id: deviceIdSchema,
     label: z.string().max(64).optional(),
     rssi_dbm: z.number().int().min(-120).max(0).optional(),
     battery_v: z.number().finite().min(0).max(30).optional(),
@@ -37,12 +47,12 @@ const ingestSchema = z.union([
     readings: z.array(readingItemSchema).min(1).max(32),
   }),
   z.object({
-    device_id: z.string().min(1).max(64),
+    device_id: deviceIdSchema,
     label: z.string().max(64).optional(),
     sensor_type: sensorTypeSchema,
     value: z.number().finite(),
     raw_value: z.number().finite().optional(),
-    unit: z.string().min(1).max(16),
+    unit: unitSchema,
     alarm: z.boolean().optional(),
     recorded_at: z.string().max(64).optional(),
     rssi_dbm: z.number().int().min(-120).max(0).optional(),

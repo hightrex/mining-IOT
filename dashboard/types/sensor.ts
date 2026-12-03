@@ -130,6 +130,33 @@ export function isValidSensorType(value: string): boolean {
   return SENSOR_TYPE_REGEX.test(value);
 }
 
+export const DEVICE_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$/;
+
+export const RESERVED_DEVICE_IDS = new Set([
+  "global",
+  "all",
+  "system",
+  "time",
+  "__proto__",
+  "constructor",
+  "prototype",
+  "tostring",
+  "valueof",
+]);
+
+export function isValidDeviceId(value: string): boolean {
+  return (
+    DEVICE_ID_REGEX.test(value) &&
+    !RESERVED_DEVICE_IDS.has(value.toLowerCase())
+  );
+}
+
+export const UNIT_REGEX = /^[a-zA-Z0-9%/°µμ._^ -]{1,16}$/;
+
+export function isValidUnit(value: string): boolean {
+  return UNIT_REGEX.test(value) && !/^[=+\-@\t\r]/.test(value);
+}
+
 /**
  * Core 4 sensors shown on an empty/initial dashboard before new sensor types arrive.
  */
