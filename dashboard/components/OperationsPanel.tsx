@@ -28,7 +28,7 @@ interface OperationsPanelProps {
     scope: string,
     next: ThresholdConfig,
     clearOverride?: boolean
-  ) => Promise<{ mqttPublished?: boolean }>;
+  ) => Promise<{ ok: boolean; mqttPublished?: boolean; error?: string }>;
 }
 
 type TabKey = "events" | "telemetry" | "settings";
@@ -84,7 +84,9 @@ export function OperationsPanel({
     buildDraft(thresholds, deviceOverrides, selectedDeviceId ?? "global", sensorTypes, latestBySensor)
   );
   const [saving, setSaving] = useState(false);
-  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
 
   useEffect(() => {
     setEditScope(selectedDeviceId ?? "global");
@@ -116,27 +118,43 @@ export function OperationsPanel({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
-    setSavedMsg(null);
+    setSaveStatus(null);
     const res = await onSaveThresholds(editScope, draft, false);
     setSaving(false);
-    setSavedMsg(
-      res.mqttPublished
+    if (!res.ok) {
+      setSaveStatus({
+        ok: false,
+        text: `Failed to save thresholds: ${res.error ?? "server error"}`,
+      });
+      return;
+    }
+    setSaveStatus({
+      ok: true,
+      text: res.mqttPublished
         ? "Thresholds saved & published to MQTT retained config."
-        : "Thresholds saved to server DB (MQTT broker not connected)."
-    );
+        : "Thresholds saved to server DB (MQTT broker not connected).",
+    });
   }
 
   async function handleClearOverride() {
     if (editScope === "global") return;
     setSaving(true);
-    setSavedMsg(null);
+    setSaveStatus(null);
     const res = await onSaveThresholds(editScope, draft, true);
     setSaving(false);
-    setSavedMsg(
-      res.mqttPublished
+    if (!res.ok) {
+      setSaveStatus({
+        ok: false,
+        text: `Failed to clear override: ${res.error ?? "server error"}`,
+      });
+      return;
+    }
+    setSaveStatus({
+      ok: true,
+      text: res.mqttPublished
         ? `Cleared override for ${editScope} & synced MQTT retained config.`
-        : `Cleared override for ${editScope}; reverted to global defaults.`
-    );
+        : `Cleared override for ${editScope}; reverted to global defaults.`,
+    });
   }
 
   const hasNodeOverride = editScope !== "global" && Boolean(deviceOverrides[editScope]);
@@ -298,7 +316,7 @@ export function OperationsPanel({
                     value={editScope}
                     onChange={(e) => {
                       setEditScope(e.target.value);
-                      setSavedMsg(null);
+                      setSaveStatus(null);
                     }}
                     className="rounded border border-panel-border bg-panel-bg px-2 py-1 font-mono text-[11px] text-slate-200"
                   >
@@ -471,7 +489,14 @@ export function OperationsPanel({
                     ? "Save Global Thresholds"
                     : `Save ${editScope} Override`}
                 </button>
-                {savedMsg && <span className="text-status-ok">{savedMsg}</span>}
+                {saveStatus && (
+                  <span
+                    role={saveStatus.ok ? "status" : "alert"}
+                    className={saveStatus.ok ? "text-status-ok" : "text-status-alarm"}
+                  >
+                    {saveStatus.text}
+                  </span>
+                )}
               </div>
             </form>
 

@@ -14,8 +14,7 @@
  *   MQTT_HOST=127.0.0.1 MQTT_PORT=1883 npm run mqtt-bridge
  */
 import net from "net";
-import fs from "fs";
-import path from "path";
+import { loadEnvLocal } from "../lib/envFile";
 import {
   buildConnectPacket,
   buildPubackPacket,
@@ -71,20 +70,6 @@ export function validateAndBindTelemetryPayload(
     deviceId: topicDeviceId,
     payload: JSON.stringify(obj),
   };
-}
-
-function loadEnvLocal(): Record<string, string> {
-  const envPath = path.resolve(process.cwd(), ".env.local");
-  if (!fs.existsSync(envPath)) return {};
-  const content = fs.readFileSync(envPath, "utf-8");
-  const vars: Record<string, string> = {};
-  for (const line of content.split("\n")) {
-    const match = line.match(/^([A-Z_]+)=(.*)$/);
-    const key = match?.[1];
-    const value = match?.[2];
-    if (key && value !== undefined) vars[key] = value.trim();
-  }
-  return vars;
 }
 
 async function postJson(

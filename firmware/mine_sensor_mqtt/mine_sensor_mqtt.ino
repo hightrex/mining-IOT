@@ -129,6 +129,7 @@ PubSubClient mqtt(wifiClient);
 
 volatile uint32_t vibrationEdgeCount = 0;
 volatile int64_t lastVibrationUs = 0;
+portMUX_TYPE vibMux = portMUX_INITIALIZER_UNLOCKED;
 bool ntpConfigured = false;
 unsigned long lastSampleMs = 0;
 unsigned long lastMqttAttemptMs = 0;
@@ -155,10 +156,12 @@ char txBuf[TELEMETRY_BUF_SIZE];
 
 void IRAM_ATTR onVibrationEdge() {
   int64_t nowUs = esp_timer_get_time();
+  portENTER_CRITICAL_ISR(&vibMux);
   if (nowUs - lastVibrationUs >= VIBRATION_DEBOUNCE_US) {
     vibrationEdgeCount++;
     lastVibrationUs = nowUs;
   }
+  portEXIT_CRITICAL_ISR(&vibMux);
 }
 
 void initDeviceIdentity() {
@@ -249,21 +252,27 @@ void enqueueOfflineBatch(const char* json, size_t len) {
     return;
   }
 
-  if (queueCount == OFFLINE_QUEUE_SIZE) {
-    // Drop oldest sample to preserve freshest telemetry
-    queueHead = (queueHead + 1) % OFFLINE_QUEUE_SIZE;
-    queueCount--;
-  }
-  uint16_t tail = (queueHead + queueCount) % OFFLINE_QUEUE_SIZE;
+  bool droppingOldest = (queueCount == OFFLINE_QUEUE_SIZE);
+  uint16_t tail = droppingOldest
+    ? queueHead
+    : (queueHead + queueCount) % OFFLINE_QUEUE_SIZE;
   char pathBuf[24];
   snprintf(pathBuf, sizeof(pathBuf), "/q_%u.json", (unsigned)tail);
   File f = LittleFS.open(pathBuf, FILE_WRITE);
-  if (f) {
-    f.write((const uint8_t*)json, len);
-    f.close();
-    queueCount++;
-    saveQueueMeta();
+  if (!f) return;
+  size_t written = f.write((const uint8_t*)json, len);
+  f.close();
+  if (written != len) {
+    LittleFS.remove(pathBuf);
+    return;
   }
+
+  if (droppingOldest) {
+    queueHead = (queueHead + 1) % OFFLINE_QUEUE_SIZE;
+  } else {
+    queueCount++;
+  }
+  saveQueueMeta();
 }
 
 bool flushOneQueuedBatch() {
@@ -294,7 +303,18 @@ bool flushOneQueuedBatch() {
   txBuf[len] = '\0';
   f.close();
 
-  if (len > 0 && mqtt.publish(topicTelemetry, txBuf, false)) {
+  uint16_t bufCap = mqtt.getBufferSize();
+  size_t maxPayload = bufCap > 64 ? (size_t)(bufCap - 64) : 0;
+  if (len == 0 || len >= TELEMETRY_BUF_SIZE || len > maxPayload) {
+    Serial.printf("Discarding corrupt/oversized queued batch %s (%u bytes)\n", pathBuf, (unsigned)len);
+    LittleFS.remove(pathBuf);
+    queueHead = (queueHead + 1) % OFFLINE_QUEUE_SIZE;
+    queueCount--;
+    saveQueueMeta();
+    return false;
+  }
+
+  if (mqtt.publish(topicTelemetry, txBuf, false)) {
     LittleFS.remove(pathBuf);
     queueHead = (queueHead + 1) % OFFLINE_QUEUE_SIZE;
     queueCount--;
@@ -349,13 +369,17 @@ void applyRuleFromJson(JsonObjectConst rulesObj, EdgeRule target[4]) {
     JsonObjectConst r = rulesObj[keys[i]];
     if (r.isNull()) continue;
     target[i].enabled = r["enabled"] | target[i].enabled;
-    const char* op = r["op"] | target[i].op;
-    strncpy(target[i].op, op, sizeof(target[i].op) - 1);
-    target[i].op[sizeof(target[i].op) - 1] = '\0';
+    if (r["op"].is<const char*>()) {
+      const char* op = r["op"].as<const char*>();
+      if (strcmp(op, "gte") == 0 || strcmp(op, "lte") == 0 || strcmp(op, "eq") == 0) {
+        strncpy(target[i].op, op, sizeof(target[i].op) - 1);
+        target[i].op[sizeof(target[i].op) - 1] = '\0';
+      }
+    }
     target[i].value = r["value"] | target[i].value;
-    float hyst = r["hysteresis"] | 0.0f;
+    float hyst = r["hysteresis"] | target[i].hysteresis;
     target[i].hysteresis = hyst >= 0.0f ? hyst : 0.0f;
-    int deb = r["debounce"] | 1;
+    int deb = r["debounce"] | (int)target[i].debounce;
     target[i].debounce = (uint8_t)constrain(deb, 1, 20);
   }
 }
@@ -577,10 +601,10 @@ size_t buildTelemetryJson(char* outBuf, size_t outSize) {
     dhtValid = true;
   }
 
-  noInterrupts();
+  portENTER_CRITICAL(&vibMux);
   uint32_t edgeCount = vibrationEdgeCount;
   vibrationEdgeCount = 0;
-  interrupts();
+  portEXIT_CRITICAL(&vibMux);
   bool pinActive = (digitalRead(VIBRATION_PIN) == LOW);
   bool vibDetected = (edgeCount >= VIBRATION_MIN_EDGES) || pinActive;
 
@@ -599,7 +623,7 @@ size_t buildTelemetryJson(char* outBuf, size_t outSize) {
   }
   doc["rssi_dbm"]      = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : -100;
   doc["power_mode"]    = ENABLE_DEEP_SLEEP ? "deep_sleep" : (BATTERY_PIN >= 0 ? "battery" : "mains");
-  doc["uptime_s"]      = (unsigned long)(millis() / 1000UL);
+  doc["uptime_s"]      = (unsigned long long)(esp_timer_get_time() / 1000000ULL);
   doc["sample_age_ms"] = sampleAgeMs;
 
   char tsBuf[25];
@@ -623,8 +647,28 @@ size_t buildTelemetryJson(char* outBuf, size_t outSize) {
   // Example (GY-BMP280): addReading(readings, "pressure", pressureHpa, "hPa");
   // Example (HC-SR04):   addReading(readings, "ultrasonic_level", distanceCm, "cm");
 
-  return serializeJson(doc, outBuf, outSize);
+  if (doc.overflowed()) {
+    Serial.println("Telemetry JSON document overflowed — dropping batch");
+    return 0;
+  }
+  size_t written = serializeJson(doc, outBuf, outSize);
+  return written < outSize ? written : 0;
 }
+
+#if ENABLE_DEEP_SLEEP
+bool waitForLinkDeepSleep(unsigned long maxWaitMs = 12000UL) {
+  unsigned long startMs = millis();
+  while (millis() - startMs < maxWaitMs) {
+    esp_task_wdt_reset();
+    maintainWiFi();
+    if (maintainMqtt()) {
+      return true;
+    }
+    delay(100);
+  }
+  return mqtt.connected();
+}
+#endif
 
 void setup() {
   Serial.begin(115200);
@@ -658,6 +702,36 @@ void setup() {
 void loop() {
   esp_task_wdt_reset();
 
+#if ENABLE_DEEP_SLEEP
+  bool mqttUp = waitForLinkDeepSleep();
+  while (mqttUp && queueCount > 0) {
+    esp_task_wdt_reset();
+    if (!flushOneQueuedBatch()) break;
+    mqtt.loop();
+  }
+  size_t len = buildTelemetryJson(txBuf, sizeof(txBuf));
+  if (len > 0 && len < sizeof(txBuf)) {
+    if (queueCount == 0 && mqttUp && mqtt.publish(topicTelemetry, txBuf, false)) {
+      Serial.printf("MQTT TX (%u bytes, RSSI %d dBm): %s\n",
+                    (unsigned)len, WiFi.RSSI(), txBuf);
+    } else {
+      enqueueOfflineBatch(txBuf, len);
+      Serial.printf("Deep sleep backlog queued (%u/%d)\n",
+                    (unsigned)queueCount, fsReady ? OFFLINE_QUEUE_SIZE : RAM_FALLBACK_QUEUE_SIZE);
+    }
+  }
+  if (mqtt.connected()) {
+    mqtt.loop();
+    wifiClient.flush();
+    delay(150);
+    mqtt.disconnect();
+    delay(50);
+  }
+  Serial.printf("Entering deep sleep for %d s...\n", DEEP_SLEEP_SECONDS);
+  Serial.flush();
+  esp_sleep_enable_timer_wakeup((uint64_t)DEEP_SLEEP_SECONDS * 1000000ULL);
+  esp_deep_sleep_start();
+#else
   maintainWiFi();
   bool mqttUp = maintainMqtt();
 
@@ -671,26 +745,19 @@ void loop() {
     size_t len = buildTelemetryJson(txBuf, sizeof(txBuf));
 
     // Preserve strict FIFO chronology when draining buffered offline batches.
-    if (queueCount == 0 && mqttUp && mqtt.publish(topicTelemetry, txBuf, false)) {
-      Serial.printf("MQTT TX (%u bytes, RSSI %d dBm): %s\n",
-                    (unsigned)len, WiFi.RSSI(), txBuf);
-    } else {
-      enqueueOfflineBatch(txBuf, len);
-      Serial.printf("%s — queued batch (%u/%d)\n",
-                    queueCount > 0 && mqttUp ? "Draining backlog" : "Link offline",
-                    (unsigned)queueCount, fsReady ? OFFLINE_QUEUE_SIZE : RAM_FALLBACK_QUEUE_SIZE);
+    if (len > 0 && len < sizeof(txBuf)) {
+      if (queueCount == 0 && mqttUp && mqtt.publish(topicTelemetry, txBuf, false)) {
+        Serial.printf("MQTT TX (%u bytes, RSSI %d dBm): %s\n",
+                      (unsigned)len, WiFi.RSSI(), txBuf);
+      } else {
+        enqueueOfflineBatch(txBuf, len);
+        Serial.printf("%s — queued batch (%u/%d)\n",
+                      queueCount > 0 && mqttUp ? "Draining backlog" : "Link offline",
+                      (unsigned)queueCount, fsReady ? OFFLINE_QUEUE_SIZE : RAM_FALLBACK_QUEUE_SIZE);
+      }
     }
-
-#if ENABLE_DEEP_SLEEP
-    if (mqttUp) {
-      mqtt.disconnect();
-    }
-    Serial.printf("Entering deep sleep for %d s...\n", DEEP_SLEEP_SECONDS);
-    Serial.flush();
-    esp_sleep_enable_timer_wakeup((uint64_t)DEEP_SLEEP_SECONDS * 1000000ULL);
-    esp_deep_sleep_start();
-#endif
   }
 
   delay(25);
+#endif
 }

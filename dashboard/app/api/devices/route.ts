@@ -8,7 +8,7 @@ import {
   getGlobalThresholds,
   getLatestAlarmTriggerTimes,
 } from "@/lib/db";
-import { ensureOfflineMonitorStarted, runOfflineSweep } from "@/lib/offlineMonitor";
+import { ensureOfflineMonitorStarted } from "@/lib/offlineMonitor";
 import { isValidDeviceId } from "@/types/sensor";
 
 export async function GET(req: NextRequest) {
@@ -23,7 +23,6 @@ export async function GET(req: NextRequest) {
   }
 
   ensureOfflineMonitorStarted();
-  runOfflineSweep();
 
   return NextResponse.json({
     devices: getDevices(),

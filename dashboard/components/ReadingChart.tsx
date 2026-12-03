@@ -43,7 +43,7 @@ export function ReadingChart({ sensorType, history, thresholds }: ReadingChartPr
     rule?.enabled && meta.kind === "numeric" ? rule.value : null;
   const opSymbol = rule?.op === "lte" ? "≤" : "≥";
   const warnLimit =
-    meta.kind === "numeric" ? getWarningThreshold(rule) : null;
+    meta.kind === "numeric" ? getWarningThreshold(rule, meta.warningMargin) : null;
   const hyst = rule?.hysteresis ?? 0;
   const hystValue =
     limit !== null && hyst > 0

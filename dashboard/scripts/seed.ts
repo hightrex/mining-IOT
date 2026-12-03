@@ -8,22 +8,7 @@
  *   npm run seed
  *   npm run seed -- --fleet   # simulates two nodes (sim-conveyor-01 + sim-sump-02)
  */
-import fs from "fs";
-import path from "path";
-
-function loadEnvLocal(): Record<string, string> {
-  const envPath = path.resolve(process.cwd(), ".env.local");
-  if (!fs.existsSync(envPath)) return {};
-  const content = fs.readFileSync(envPath, "utf-8");
-  const vars: Record<string, string> = {};
-  for (const line of content.split("\n")) {
-    const match = line.match(/^([A-Z_]+)=(.*)$/);
-    const key = match?.[1];
-    const value = match?.[2];
-    if (key && value !== undefined) vars[key] = value.trim();
-  }
-  return vars;
-}
+import { loadEnvLocal } from "../lib/envFile";
 
 const env = loadEnvLocal();
 const API_KEY = env.INGEST_API_KEY;

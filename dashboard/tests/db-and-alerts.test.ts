@@ -1,16 +1,25 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
+import {
+  dispatchExternalAlerts,
+  redactSecret,
+  sanitizeAlertText,
+} from "../lib/alerts";
 import { csvCell } from "../lib/csv";
+import { parseEnvContent } from "../lib/envFile";
 import {
   checkLoginRateLimit,
   clearLoginFailures,
   recordLoginFailure,
 } from "../lib/rateLimit";
+import { readJsonWithLimit } from "../lib/request";
 import {
+  getSensorMeta,
   getWarningThreshold,
   isPreAlarmWarning,
   isValidDeviceId,
@@ -26,6 +35,7 @@ process.env.DATABASE_PATH = tempDbPath;
 const authMod = require("../lib/auth") as typeof import("../lib/auth");
 const dbMod = require("../lib/db") as typeof import("../lib/db");
 const {
+  CapacityError,
   acknowledgeAlarms,
   clearDeviceThresholds,
   evaluateAlarm,
@@ -527,4 +537,121 @@ test("out-of-order historical reading does not overwrite newer getLatestReadings
   assert.ok(latest);
   assert.equal(latest.value, 31.5);
   assert.equal(latest.timestamp, liveIso);
+});
+
+test("parseEnvContent handles quotes, inline comments, export prefix, and digit keys", () => {
+  const parsed = parseEnvContent(`
+    # comment
+    export API_V2_KEY="secret#123"
+    SINGLE='hello world'
+    UNQUOTED=abc123 # trailing comment
+    SPACES = "padded"
+  `);
+  assert.equal(parsed.API_V2_KEY, "secret#123");
+  assert.equal(parsed.SINGLE, "hello world");
+  assert.equal(parsed.UNQUOTED, "abc123");
+  assert.equal(parsed.SPACES, "padded");
+});
+
+test("getWarningThreshold handles pressure margin and sub-zero lte thresholds", () => {
+  const pressureMeta = getSensorMeta("pressure");
+  const pressureRule = { enabled: true, op: "lte" as const, value: 980 };
+  assert.equal(getWarningThreshold(pressureRule, pressureMeta.warningMargin), 990);
+  assert.equal(
+    isPreAlarmWarning(1013, pressureRule, false, pressureMeta.warningMargin),
+    false
+  );
+  assert.equal(
+    isPreAlarmWarning(989, pressureRule, false, pressureMeta.warningMargin),
+    true
+  );
+
+  assert.equal(getWarningThreshold({ enabled: true, op: "lte", value: 0 }), 2);
+  assert.equal(getWarningThreshold({ enabled: true, op: "lte", value: -5 }), -3);
+});
+
+test("alerts sanitize control chars, redact tokens, and only cooldown after delivery", async () => {
+  assert.equal(sanitizeAlertText("node\r\nfake\tline"), "node fake line");
+  assert.equal(
+    redactSecret("request to https://api.telegram.org/botSECRET_TOK/sendMessage failed", "SECRET_TOK"),
+    "request to https://api.telegram.org/bot[REDACTED]/sendMessage failed"
+  );
+
+  let callCount = 0;
+  const server = http.createServer((_req, res) => {
+    callCount++;
+    res.statusCode = callCount === 1 ? 500 : 200;
+    res.end(callCount === 1 ? "err" : "ok");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as { port: number };
+  const prevWebhook = process.env.ALERT_WEBHOOK_URL;
+  process.env.ALERT_WEBHOOK_URL = `http://127.0.0.1:${addr.port}/hook`;
+
+  const ev = {
+    id: 1,
+    deviceId: "node-alert-retry",
+    sensorType: "temperature",
+    eventType: "alarm_triggered" as const,
+    severity: "alarm" as const,
+    message: "temperature alarm triggered (50.0 C)",
+    timestamp: new Date().toISOString(),
+  };
+
+  try {
+    // 1st attempt fails (HTTP 500) -> cooldown must NOT be locked out
+    await dispatchExternalAlerts([ev]);
+    // 2nd attempt immediately afterward must still fire and succeed (HTTP 200)
+    await dispatchExternalAlerts([ev]);
+    // 3rd attempt within 60s cooldown must be suppressed
+    await dispatchExternalAlerts([ev]);
+    assert.equal(callCount, 2);
+  } finally {
+    if (prevWebhook === undefined) delete process.env.ALERT_WEBHOOK_URL;
+    else process.env.ALERT_WEBHOOK_URL = prevWebhook;
+    server.close();
+  }
+});
+
+test("readJsonWithLimit enforces byte limit and rejects invalid JSON", async () => {
+  const tooBig = new Request("http://127.0.0.1/api/login", {
+    method: "POST",
+    body: JSON.stringify({ pad: "x".repeat(500) }),
+  });
+  const resBig = await readJsonWithLimit(tooBig, 128);
+  assert.equal(resBig.ok, false);
+  if (!resBig.ok) assert.equal(resBig.status, 413);
+
+  const badJson = new Request("http://127.0.0.1/api/login", {
+    method: "POST",
+    body: "{bad",
+  });
+  const resBad = await readJsonWithLimit(badJson, 128);
+  assert.equal(resBad.ok, false);
+  if (!resBad.ok) assert.equal(resBad.status, 400);
+
+  const okReq = new Request("http://127.0.0.1/api/login", {
+    method: "POST",
+    body: JSON.stringify({ ok: true }),
+  });
+  const resOk = await readJsonWithLimit(okReq, 128);
+  assert.equal(resOk.ok, true);
+});
+
+test("ingestBatch throws CapacityError when MAX_DEVICES limit is exceeded", () => {
+  const prevMax = process.env.MAX_DEVICES;
+  process.env.MAX_DEVICES = "1";
+  try {
+    assert.throws(
+      () =>
+        ingestBatch({
+          deviceId: "node-over-cap",
+          items: [{ sensorType: "temperature", value: 22, unit: "C" }],
+        }),
+      CapacityError
+    );
+  } finally {
+    if (prevMax === undefined) delete process.env.MAX_DEVICES;
+    else process.env.MAX_DEVICES = prevMax;
+  }
 });

@@ -14,6 +14,7 @@ import {
 } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
 import { publishThresholdConfigs } from "@/lib/mqttPublisher";
+import { readJsonWithLimit } from "@/lib/request";
 import { isValidDeviceId, isValidSensorType } from "@/types/sensor";
 
 const ruleSchema = z.object({
@@ -86,8 +87,11 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  const body = await req.json().catch(() => null);
-  const parsed = thresholdPayloadSchema.safeParse(body);
+  const bodyRes = await readJsonWithLimit(req, 65_536);
+  if (!bodyRes.ok) {
+    return NextResponse.json({ error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const parsed = thresholdPayloadSchema.safeParse(bodyRes.data);
   if (!parsed.success) {
     return NextResponse.json(
       { error: "invalid thresholds", details: parsed.error.flatten() },

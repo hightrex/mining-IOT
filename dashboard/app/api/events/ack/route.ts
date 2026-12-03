@@ -5,6 +5,7 @@ import {
 } from "@/lib/auth";
 import { acknowledgeAlarms } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
+import { readJsonWithLimit } from "@/lib/request";
 import { isValidDeviceId } from "@/types/sensor";
 
 export async function POST(req: NextRequest) {
@@ -15,7 +16,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  const body = (await req.json().catch(() => ({}))) as { deviceId?: unknown };
+  const bodyRes = await readJsonWithLimit(req, 4096, { allowEmpty: true });
+  if (!bodyRes.ok) {
+    return NextResponse.json({ error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const body =
+    bodyRes.data && typeof bodyRes.data === "object"
+      ? (bodyRes.data as { deviceId?: unknown })
+      : {};
   let deviceId = "all";
   if (body.deviceId !== undefined) {
     if (typeof body.deviceId !== "string") {

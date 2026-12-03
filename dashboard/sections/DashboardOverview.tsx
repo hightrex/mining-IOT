@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
+import { useRouter } from "next/navigation";
 import {
   CORE_SENSOR_TYPES,
   getDefaultThresholds,
@@ -33,6 +34,7 @@ const HISTORY_WINDOWS: Array<{ key: HistoryWindow; label: string; ms?: number }>
 ];
 
 export function DashboardOverview() {
+  const router = useRouter();
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [historyWindow, setHistoryWindow] = useState<HistoryWindow>("live");
   const [devices, setDevices] = useState<DeviceTelemetry[]>([]);
@@ -47,54 +49,76 @@ export function DashboardOverview() {
   const [streamState, setStreamState] = useState<StreamState>("connecting");
   const [acknowledging, setAcknowledging] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const activeLoadControllerRef = useRef<AbortController | null>(null);
 
   const loadData = useCallback(
-    async (deviceFilter: string | null, win: HistoryWindow) => {
+    async (deviceFilter: string | null, win: HistoryWindow, signal?: AbortSignal) => {
       const query = deviceFilter ? `?deviceId=${encodeURIComponent(deviceFilter)}` : "";
       const ampFilter = deviceFilter ? `&deviceId=${encodeURIComponent(deviceFilter)}` : "";
       const winParam = win !== "live" ? `&window=${win}` : "";
 
-      const [latestRes, fleetRes, recentRes, histRes] = await Promise.all([
-        fetch(`/api/readings${query}`),
-        fetch(`/api/devices${query}`),
-        fetch(`/api/readings?recent=50&limit=50${ampFilter}`),
-        fetch(`/api/readings?allHistory=1&limit=60${ampFilter}${winParam}`),
-      ]);
+      try {
+        const [latestRes, fleetRes, recentRes, histRes] = await Promise.all([
+          fetch(`/api/readings${query}`, { signal }),
+          fetch(`/api/devices${query}`, { signal }),
+          fetch(`/api/readings?recent=50&limit=50${ampFilter}`, { signal }),
+          fetch(`/api/readings?allHistory=1&limit=60${ampFilter}${winParam}`, { signal }),
+        ]);
 
-      if (latestRes.ok) {
-        const { latest: latestList } = await latestRes.json();
-        const byKey: Record<string, SensorReading> = {};
-        for (const r of latestList as SensorReading[]) {
-          byKey[`${r.deviceId}:${r.sensorType}`] = r;
+        if (
+          latestRes.status === 401 ||
+          fleetRes.status === 401 ||
+          recentRes.status === 401 ||
+          histRes.status === 401
+        ) {
+          router.replace("/login");
+          return;
         }
-        setLatest(byKey);
-      }
 
-      if (fleetRes.ok) {
-        const data = await fleetRes.json();
-        setDevices(data.devices ?? []);
-        setEvents(data.events ?? []);
-        if (data.thresholds) setThresholds(data.thresholds);
-        if (data.deviceOverrides) setDeviceOverrides(data.deviceOverrides);
-        if (data.acks) setAcks(data.acks);
-        if (data.alarmStarts) setAlarmStarts(data.alarmStarts);
-      }
+        if (latestRes.ok) {
+          const { latest: latestList } = await latestRes.json();
+          const byKey: Record<string, SensorReading> = {};
+          for (const r of latestList as SensorReading[]) {
+            byKey[`${r.deviceId}:${r.sensorType}`] = r;
+          }
+          setLatest(byKey);
+        }
 
-      if (recentRes.ok) {
-        const { recent } = await recentRes.json();
-        setRecentReadings(recent ?? []);
-      }
+        if (fleetRes.ok) {
+          const data = await fleetRes.json();
+          setDevices(data.devices ?? []);
+          setEvents(data.events ?? []);
+          if (data.thresholds) setThresholds(data.thresholds);
+          if (data.deviceOverrides) setDeviceOverrides(data.deviceOverrides);
+          if (data.acks) setAcks(data.acks);
+          if (data.alarmStarts) setAlarmStarts(data.alarmStarts);
+        }
 
-      if (histRes.ok) {
-        const { histories } = await histRes.json();
-        setHistory(histories ?? {});
+        if (recentRes.ok) {
+          const { recent } = await recentRes.json();
+          setRecentReadings(recent ?? []);
+        }
+
+        if (histRes.ok) {
+          const { histories } = await histRes.json();
+          setHistory(histories ?? {});
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        throw err;
       }
     },
-    []
+    [router]
   );
 
   useEffect(() => {
-    void loadData(selectedDeviceId, historyWindow);
+    activeLoadControllerRef.current?.abort();
+    const controller = new AbortController();
+    activeLoadControllerRef.current = controller;
+    void loadData(selectedDeviceId, historyWindow, controller.signal);
+    return () => controller.abort();
   }, [selectedDeviceId, historyWindow, loadData]);
 
   useEffect(() => {
@@ -103,10 +127,19 @@ export function DashboardOverview() {
   }, []);
 
   useEffect(() => {
+    let unmounted = false;
+    let wasDisconnected = false;
     const source = new EventSource("/api/readings/stream");
 
     source.onopen = () => {
       setStreamState("live");
+      if (wasDisconnected) {
+        wasDisconnected = false;
+        activeLoadControllerRef.current?.abort();
+        const controller = new AbortController();
+        activeLoadControllerRef.current = controller;
+        void loadData(selectedDeviceId, historyWindow, controller.signal);
+      }
     };
 
     source.onmessage = (event) => {
@@ -202,11 +235,25 @@ export function DashboardOverview() {
     };
 
     source.onerror = () => {
+      wasDisconnected = true;
       setStreamState("reconnecting");
+      void fetch("/api/devices")
+        .then((res) => {
+          if (!unmounted && res.status === 401) {
+            source.close();
+            router.replace("/login");
+          }
+        })
+        .catch(() => {
+          // Network offline — EventSource will continue reconnecting
+        });
     };
 
-    return () => source.close();
-  }, [selectedDeviceId, historyWindow]);
+    return () => {
+      unmounted = true;
+      source.close();
+    };
+  }, [selectedDeviceId, historyWindow, loadData, router]);
 
   async function handleAcknowledge() {
     setAcknowledging(true);
@@ -216,6 +263,10 @@ export function DashboardOverview() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ deviceId: selectedDeviceId ?? "all" }),
       });
+      if (res.status === 401) {
+        router.replace("/login");
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         if (data.acks) setAcks(data.acks);
@@ -229,23 +280,35 @@ export function DashboardOverview() {
     scope: string,
     next: ThresholdConfig,
     clearOverride = false
-  ): Promise<{ mqttPublished?: boolean }> {
-    const res = await fetch("/api/settings/thresholds", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        scope,
-        clearOverride,
-        thresholds: clearOverride ? undefined : next,
-      }),
-    });
-    if (res.ok) {
+  ): Promise<{ ok: boolean; mqttPublished?: boolean; error?: string }> {
+    try {
+      const res = await fetch("/api/settings/thresholds", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scope,
+          clearOverride,
+          thresholds: clearOverride ? undefined : next,
+        }),
+      });
+      if (res.status === 401) {
+        router.replace("/login");
+        return { ok: false, error: "Session expired — please sign in again." };
+      }
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        return { ok: false, error: errBody?.error ?? `HTTP ${res.status}` };
+      }
       const data = await res.json();
       if (data.globalThresholds) setThresholds(data.globalThresholds);
       if (data.deviceOverrides) setDeviceOverrides(data.deviceOverrides);
-      return { mqttPublished: Boolean(data.mqttPublished) };
+      return { ok: true, mqttPublished: Boolean(data.mqttPublished) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "network error",
+      };
     }
-    return {};
   }
 
   const latestValues = useMemo(() => Object.values(latest), [latest]);

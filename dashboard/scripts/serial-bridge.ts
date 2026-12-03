@@ -13,7 +13,7 @@
  */
 import { execFileSync } from "child_process";
 import fs from "fs";
-import path from "path";
+import { loadEnvLocal } from "../lib/envFile";
 import {
   isValidDeviceId,
   isValidSensorType,
@@ -21,20 +21,6 @@ import {
   type IngestPayload,
   type IngestReadingItem,
 } from "../types/sensor";
-
-function loadEnvLocal(): Record<string, string> {
-  const envPath = path.resolve(process.cwd(), ".env.local");
-  if (!fs.existsSync(envPath)) return {};
-  const content = fs.readFileSync(envPath, "utf-8");
-  const vars: Record<string, string> = {};
-  for (const line of content.split("\n")) {
-    const match = line.match(/^([A-Z_]+)=(.*)$/);
-    const key = match?.[1];
-    const value = match?.[2];
-    if (key && value !== undefined) vars[key] = value.trim();
-  }
-  return vars;
-}
 
 function detectSerialPort(): string | null {
   const candidates = [

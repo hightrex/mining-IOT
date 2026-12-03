@@ -10,21 +10,10 @@
  */
 import Database from "better-sqlite3";
 import fs from "fs";
-import path from "path";
+import { loadEnvLocal } from "../lib/envFile";
 
-function loadDatabasePath(): string {
-  const envPath = path.resolve(process.cwd(), ".env.local");
-  if (fs.existsSync(envPath)) {
-    const content = fs.readFileSync(envPath, "utf-8");
-    for (const line of content.split("\n")) {
-      const match = line.match(/^DATABASE_PATH=(.*)$/);
-      if (match?.[1]) return match[1].trim();
-    }
-  }
-  return process.env.DATABASE_PATH ?? "./data/readings.db";
-}
-
-const dbPath = loadDatabasePath();
+const env = loadEnvLocal();
+const dbPath = env.DATABASE_PATH ?? process.env.DATABASE_PATH ?? "./data/readings.db";
 if (!fs.existsSync(dbPath)) {
   console.log(`No database file found at ${dbPath} — nothing to reset.`);
   process.exit(0);
@@ -32,6 +21,7 @@ if (!fs.existsSync(dbPath)) {
 
 const seedOnly = process.argv.includes("--seed");
 const db = new Database(dbPath);
+db.pragma("busy_timeout = 5000");
 
 if (seedOnly) {
   const r = db.prepare("DELETE FROM readings WHERE device_id LIKE 'sim-%'").run();

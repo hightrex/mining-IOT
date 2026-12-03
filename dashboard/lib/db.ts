@@ -29,6 +29,14 @@ if (!fs.existsSync(dir)) {
 
 const db = new Database(DB_PATH);
 db.pragma("journal_mode = WAL");
+db.pragma("busy_timeout = 5000");
+
+export class CapacityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CapacityError";
+  }
+}
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS readings (
@@ -209,83 +217,91 @@ export function updateThresholds(
   next: unknown,
   deviceId?: string
 ): ThresholdConfig {
-  if (deviceId && deviceId !== "global") {
-    const overrides = getDeviceThresholdOverrides();
-    const incoming = normalizeThresholdRuleMap(next);
-    const mergedDevice: ThresholdConfig = {
-      ...(overrides[deviceId] ?? {}),
+  const tx = db.transaction(() => {
+    if (deviceId && deviceId !== "global") {
+      const overrides = getDeviceThresholdOverrides();
+      const incoming = normalizeThresholdRuleMap(next);
+      const mergedDevice: ThresholdConfig = {
+        ...(overrides[deviceId] ?? {}),
+        ...incoming,
+      };
+      overrides[deviceId] = mergedDevice;
+
+      db.prepare(
+        `INSERT INTO settings (key, value) VALUES ('device_thresholds', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      ).run(JSON.stringify(overrides));
+
+      const effective = getThresholds(deviceId);
+      const activeSummary = summarizeActiveRules(effective);
+      insertEvent({
+        deviceId,
+        sensorType: null,
+        eventType: "threshold_updated",
+        severity: "info",
+        message: activeSummary
+          ? `Node ${deviceId} thresholds overridden (${activeSummary})`
+          : `Node ${deviceId} thresholds overridden (all alarms disabled)`,
+      });
+
+      return effective;
+    }
+
+    const incoming = normalizePartialThresholds(next);
+    const nextStored: ThresholdConfig = {
+      ...getStoredGlobalThresholdOverrides(),
       ...incoming,
     };
-    overrides[deviceId] = mergedDevice;
 
     db.prepare(
-      `INSERT INTO settings (key, value) VALUES ('device_thresholds', ?)
+      `INSERT INTO settings (key, value) VALUES ('thresholds', ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-    ).run(JSON.stringify(overrides));
+    ).run(JSON.stringify(nextStored));
 
-    const effective = getThresholds(deviceId);
+    const effective: ThresholdConfig = {
+      ...getEnvBaseThresholds(),
+      ...nextStored,
+    };
+
     const activeSummary = summarizeActiveRules(effective);
     insertEvent({
-      deviceId,
+      deviceId: "system",
       sensorType: null,
       eventType: "threshold_updated",
       severity: "info",
       message: activeSummary
-        ? `Node ${deviceId} thresholds overridden (${activeSummary})`
-        : `Node ${deviceId} thresholds overridden (all alarms disabled)`,
+        ? `Thresholds updated (${activeSummary})`
+        : "Thresholds updated (all alarms disabled)",
     });
 
     return effective;
-  }
-
-  const incoming = normalizePartialThresholds(next);
-  const nextStored: ThresholdConfig = {
-    ...getStoredGlobalThresholdOverrides(),
-    ...incoming,
-  };
-
-  db.prepare(
-    `INSERT INTO settings (key, value) VALUES ('thresholds', ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-  ).run(JSON.stringify(nextStored));
-
-  const effective: ThresholdConfig = {
-    ...getEnvBaseThresholds(),
-    ...nextStored,
-  };
-
-  const activeSummary = summarizeActiveRules(effective);
-  insertEvent({
-    deviceId: "system",
-    sensorType: null,
-    eventType: "threshold_updated",
-    severity: "info",
-    message: activeSummary
-      ? `Thresholds updated (${activeSummary})`
-      : "Thresholds updated (all alarms disabled)",
   });
 
-  return effective;
+  return tx();
 }
 
 export function clearDeviceThresholds(deviceId: string): ThresholdConfig {
-  const overrides = getDeviceThresholdOverrides();
-  if (Object.prototype.hasOwnProperty.call(overrides, deviceId)) {
-    delete overrides[deviceId];
-    db.prepare(
-      `INSERT INTO settings (key, value) VALUES ('device_thresholds', ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-    ).run(JSON.stringify(overrides));
+  const tx = db.transaction(() => {
+    const overrides = getDeviceThresholdOverrides();
+    if (Object.prototype.hasOwnProperty.call(overrides, deviceId)) {
+      delete overrides[deviceId];
+      db.prepare(
+        `INSERT INTO settings (key, value) VALUES ('device_thresholds', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      ).run(JSON.stringify(overrides));
 
-    insertEvent({
-      deviceId,
-      sensorType: null,
-      eventType: "threshold_updated",
-      severity: "info",
-      message: `Node ${deviceId} reverted to global default thresholds.`,
-    });
-  }
-  return getGlobalThresholds();
+      insertEvent({
+        deviceId,
+        sensorType: null,
+        eventType: "threshold_updated",
+        severity: "info",
+        message: `Node ${deviceId} reverted to global default thresholds.`,
+      });
+    }
+    return getGlobalThresholds();
+  });
+
+  return tx();
 }
 
 function isRuleBreaching(rule: SensorThresholdRule, value: number): boolean {
@@ -465,12 +481,42 @@ export function ingestBatch(input: BatchIngestInput): {
   const timestamp = new Date(serverNowMs).toISOString();
   const thresholds = getThresholds(input.deviceId);
 
+  const maxDevices = Math.max(1, Number(process.env.MAX_DEVICES ?? 200) || 200);
+  const maxSensorTypes = Math.max(1, Number(process.env.MAX_SENSOR_TYPES ?? 100) || 100);
+
   const runTx = db.transaction(() => {
     const existingDevice = db
       .prepare("SELECT device_id, last_seen, power_mode, link_state FROM devices WHERE device_id = ?")
       .get(input.deviceId) as
       | { device_id: string; last_seen: string; power_mode: PowerMode; link_state: string | null }
       | undefined;
+
+    if (!existingDevice) {
+      const devCount = (
+        db.prepare("SELECT COUNT(*) AS cnt FROM devices").get() as { cnt: number }
+      ).cnt;
+      if (devCount >= maxDevices) {
+        throw new CapacityError(`device limit reached (${maxDevices})`);
+      }
+    }
+
+    const existingTypes = new Set(
+      (
+        db.prepare("SELECT DISTINCT sensor_type FROM readings").all() as Array<{
+          sensor_type: string;
+        }>
+      ).map((r) => r.sensor_type)
+    );
+    let newTypeCount = 0;
+    for (const item of input.items) {
+      if (!existingTypes.has(item.sensorType)) {
+        existingTypes.add(item.sensorType);
+        newTypeCount++;
+      }
+    }
+    if (newTypeCount > 0 && existingTypes.size > maxSensorTypes) {
+      throw new CapacityError(`sensor_type limit reached (${maxSensorTypes})`);
+    }
 
     const createdEvents: AuditEvent[] = [];
     if (!existingDevice) {
@@ -966,28 +1012,32 @@ export function acknowledgeAlarms(deviceId = "all"): {
   event: AuditEvent;
   acks: AlarmAckMap;
 } {
-  const nowIso = new Date().toISOString();
-  const current = getAlarmAcks();
-  const next: AlarmAckMap = { ...current, [deviceId]: nowIso };
+  const tx = db.transaction(() => {
+    const nowIso = new Date().toISOString();
+    const current = getAlarmAcks();
+    const next: AlarmAckMap = { ...current, [deviceId]: nowIso };
 
-  db.prepare(
-    `INSERT INTO settings (key, value) VALUES ('alarm_acks', ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-  ).run(JSON.stringify(next));
+    db.prepare(
+      `INSERT INTO settings (key, value) VALUES ('alarm_acks', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+    ).run(JSON.stringify(next));
 
-  const event = insertEvent({
-    deviceId,
-    sensorType: null,
-    eventType: "alarm_acknowledged",
-    severity: "info",
-    message:
-      deviceId === "all"
-        ? "Operator acknowledged active site alarms."
-        : `Operator acknowledged alarms for ${deviceId}.`,
-    timestamp: nowIso,
+    const event = insertEvent({
+      deviceId,
+      sensorType: null,
+      eventType: "alarm_acknowledged",
+      severity: "info",
+      message:
+        deviceId === "all"
+          ? "Operator acknowledged active site alarms."
+          : `Operator acknowledged alarms for ${deviceId}.`,
+      timestamp: nowIso,
+    });
+
+    return { event, acks: next };
   });
 
-  return { event, acks: next };
+  return tx();
 }
 
 export function getLatestAlarmTriggerTimes(
@@ -1045,53 +1095,57 @@ export function markDeviceLinkState(
   linkState: "online" | "offline",
   reason?: string
 ): { device: DeviceTelemetry | null; event: AuditEvent | null } {
-  const existing = db
-    .prepare("SELECT * FROM devices WHERE device_id = ?")
-    .get(deviceId) as any | undefined;
-  if (!existing) {
-    return { device: null, event: null };
-  }
+  const tx = db.transaction(() => {
+    const existing = db
+      .prepare("SELECT * FROM devices WHERE device_id = ?")
+      .get(deviceId) as any | undefined;
+    if (!existing) {
+      return { device: null, event: null };
+    }
 
-  const prevLinkState = existing.link_state as string | null;
-  const nowIso = new Date().toISOString();
+    const prevLinkState = existing.link_state as string | null;
+    const nowIso = new Date().toISOString();
 
-  if (linkState === "online") {
-    db.prepare(
-      "UPDATE devices SET link_state = 'online', last_seen = ? WHERE device_id = ?"
-    ).run(nowIso, deviceId);
-  } else {
-    db.prepare("UPDATE devices SET link_state = 'offline' WHERE device_id = ?").run(
-      deviceId
-    );
-  }
+    if (linkState === "online") {
+      db.prepare(
+        "UPDATE devices SET link_state = 'online', last_seen = ? WHERE device_id = ?"
+      ).run(nowIso, deviceId);
+    } else {
+      db.prepare("UPDATE devices SET link_state = 'offline' WHERE device_id = ?").run(
+        deviceId
+      );
+    }
 
-  let event: AuditEvent | null = null;
-  if (linkState === "offline" && prevLinkState !== "offline") {
-    event = insertEvent({
-      deviceId,
-      sensorType: null,
-      eventType: "device_offline",
-      severity: "warn",
-      message: reason
-        ? `Node ${deviceId} offline (${reason}).`
-        : `Node ${deviceId} went offline.`,
-      timestamp: nowIso,
-    });
-  } else if (linkState === "online" && prevLinkState === "offline") {
-    event = insertEvent({
-      deviceId,
-      sensorType: null,
-      eventType: "device_online",
-      severity: "info",
-      message: `Node ${deviceId} online.`,
-      timestamp: nowIso,
-    });
-  }
+    let event: AuditEvent | null = null;
+    if (linkState === "offline" && prevLinkState !== "offline") {
+      event = insertEvent({
+        deviceId,
+        sensorType: null,
+        eventType: "device_offline",
+        severity: "warn",
+        message: reason
+          ? `Node ${deviceId} offline (${reason}).`
+          : `Node ${deviceId} went offline.`,
+        timestamp: nowIso,
+      });
+    } else if (linkState === "online" && prevLinkState === "offline") {
+      event = insertEvent({
+        deviceId,
+        sensorType: null,
+        eventType: "device_online",
+        severity: "info",
+        message: `Node ${deviceId} online.`,
+        timestamp: nowIso,
+      });
+    }
 
-  const updated = db
-    .prepare("SELECT * FROM devices WHERE device_id = ?")
-    .get(deviceId);
-  return { device: updated ? rowToDevice(updated) : null, event };
+    const updated = db
+      .prepare("SELECT * FROM devices WHERE device_id = ?")
+      .get(deviceId);
+    return { device: updated ? rowToDevice(updated) : null, event };
+  });
+
+  return tx();
 }
 
 export function sweepOfflineDevices(

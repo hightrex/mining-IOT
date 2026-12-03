@@ -5,6 +5,7 @@
 #include <time.h>
 #include <esp_task_wdt.h>
 #include <esp_idf_version.h>
+#include <esp_timer.h>
 #include "DHT.h"
 #include "secrets.h"
 
@@ -46,11 +47,14 @@ WiFiClient wifiClient;
 HTTPClient http;
 
 volatile bool vibrationLatched = false;
+portMUX_TYPE vibMux = portMUX_INITIALIZER_UNLOCKED;
 float lastRttMs = -1.0f;
 bool ntpConfigured = false;
 
 void IRAM_ATTR onVibrationEdge() {
+  portENTER_CRITICAL_ISR(&vibMux);
   vibrationLatched = true;
+  portEXIT_CRITICAL_ISR(&vibMux);
 }
 
 void initWatchdog() {
@@ -191,10 +195,11 @@ void loop() {
                   humidity >= 0.0f && humidity <= 100.0f;
 
   // Capture both instantaneous state and any spike latched since last poll
-  noInterrupts();
-  bool vibDetected = vibrationLatched || (digitalRead(VIBRATION_PIN) == LOW);
+  portENTER_CRITICAL(&vibMux);
+  bool latched = vibrationLatched;
   vibrationLatched = false;
-  interrupts();
+  portEXIT_CRITICAL(&vibMux);
+  bool vibDetected = latched || (digitalRead(VIBRATION_PIN) == LOW);
 
   int waterRaw = readWaterMedian5();
   long span = max(1, WATER_WET_RAW - WATER_DRY_RAW);
@@ -213,7 +218,7 @@ void loop() {
   }
   doc["rssi_dbm"]      = WiFi.RSSI();
   doc["power_mode"]    = ENABLE_DEEP_SLEEP ? "deep_sleep" : (BATTERY_PIN >= 0 ? "battery" : "mains");
-  doc["uptime_s"]      = (unsigned long)(millis() / 1000UL);
+  doc["uptime_s"]      = (unsigned long long)(esp_timer_get_time() / 1000000ULL);
   doc["sample_age_ms"] = sampleAgeMs;
   char tsBuf[25];
   if (getIsoTimestamp(tsBuf, sizeof(tsBuf))) {

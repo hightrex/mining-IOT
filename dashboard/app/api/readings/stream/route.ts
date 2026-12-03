@@ -15,6 +15,10 @@ export async function GET(req: NextRequest) {
     return new Response("unauthorized", { status: 401 });
   }
 
+  if (!readingBus.tryAcquireStreamSlot()) {
+    return new Response("too many active streams", { status: 503 });
+  }
+
   ensureOfflineMonitorStarted();
 
   const token = req.cookies.get(SESSION_COOKIE)?.value;
@@ -30,6 +34,7 @@ export async function GET(req: NextRequest) {
         closed = true;
         if (heartbeat) clearInterval(heartbeat);
         readingBus.off("packet", send);
+        readingBus.releaseStreamSlot();
         try {
           controller.close();
         } catch {

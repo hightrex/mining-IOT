@@ -53,9 +53,11 @@ export function SensorCard({
     thresholdRule?.op === "lte" ? "≤" : thresholdRule?.op === "eq" ? "=" : "≥";
   const warnActive =
     meta.kind === "numeric" &&
-    isPreAlarmWarning(reading.value, thresholdRule, reading.alarm);
+    isPreAlarmWarning(reading.value, thresholdRule, reading.alarm, meta.warningMargin);
   const warnThreshold =
-    meta.kind === "numeric" ? getWarningThreshold(thresholdRule) : null;
+    meta.kind === "numeric"
+      ? getWarningThreshold(thresholdRule, meta.warningMargin)
+      : null;
 
   return (
     <div

@@ -1,7 +1,17 @@
 import type { AuditEvent } from "@/types/sensor";
 
 const COOLDOWN_MS = 60_000; // avoid spamming external channels every 5s poll
+const ALERT_TIMEOUT_MS = 5000;
 const lastSentAt = new Map<string, number>();
+
+export function sanitizeAlertText(input: string): string {
+  return input.replace(/[\r\n\t]+/g, " ").trim();
+}
+
+export function redactSecret(msg: string, secret?: string): string {
+  if (!secret) return msg;
+  return msg.split(secret).join("[REDACTED]");
+}
 
 /**
  * Dispatches optional external notifications (webhook or Telegram) when an
@@ -20,21 +30,25 @@ export async function dispatchExternalAlerts(events: AuditEvent[]): Promise<void
   if (!webhookUrl && (!tgToken || !tgChatId)) return;
 
   const now = Date.now();
+  const dueKeys: string[] = [];
   const dueEvents = alertEvents.filter((ev) => {
     const key = `${ev.deviceId}:${ev.eventType}:${ev.sensorType ?? "system"}`;
     const prev = lastSentAt.get(key) ?? 0;
     if (now - prev < COOLDOWN_MS) return false;
-    lastSentAt.set(key, now);
+    dueKeys.push(key);
     return true;
   });
 
   if (dueEvents.length === 0) return;
 
   const summaryText = dueEvents
-    .map((e) => `[MINE ALARM] ${e.deviceId}: ${e.message}`)
+    .map(
+      (e) =>
+        `[MINE ALARM] ${sanitizeAlertText(e.deviceId)}: ${sanitizeAlertText(e.message)}`
+    )
     .join("\n");
 
-  const tasks: Promise<unknown>[] = [];
+  const tasks: Promise<boolean>[] = [];
 
   if (webhookUrl) {
     tasks.push(
@@ -45,9 +59,22 @@ export async function dispatchExternalAlerts(events: AuditEvent[]): Promise<void
           text: summaryText,
           events: dueEvents,
         }),
-      }).catch((err) => {
-        console.error("Webhook alert failed:", err);
+        signal: AbortSignal.timeout(ALERT_TIMEOUT_MS),
       })
+        .then((res) => {
+          if (!res.ok) {
+            console.error(`Webhook alert returned HTTP ${res.status}`);
+            return false;
+          }
+          return true;
+        })
+        .catch((err) => {
+          console.error(
+            "Webhook alert failed:",
+            err instanceof Error ? err.message : "network error"
+          );
+          return false;
+        })
     );
   }
 
@@ -60,11 +87,30 @@ export async function dispatchExternalAlerts(events: AuditEvent[]): Promise<void
           chat_id: tgChatId,
           text: summaryText,
         }),
-      }).catch((err) => {
-        console.error("Telegram alert failed:", err);
+        signal: AbortSignal.timeout(ALERT_TIMEOUT_MS),
       })
+        .then((res) => {
+          if (!res.ok) {
+            console.error(`Telegram alert returned HTTP ${res.status}`);
+            return false;
+          }
+          return true;
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : "network error";
+          console.error("Telegram alert failed:", redactSecret(msg, tgToken));
+          return false;
+        })
     );
   }
 
-  await Promise.allSettled(tasks);
+  const results = await Promise.allSettled(tasks);
+  const anyDelivered = results.some(
+    (r) => r.status === "fulfilled" && r.value === true
+  );
+  if (anyDelivered) {
+    for (const key of dueKeys) {
+      lastSentAt.set(key, now);
+    }
+  }
 }

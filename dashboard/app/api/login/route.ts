@@ -13,6 +13,7 @@ import {
   getClientIp,
   recordLoginFailure,
 } from "@/lib/rateLimit";
+import { readJsonWithLimit } from "@/lib/request";
 
 export async function POST(req: NextRequest) {
   if (!isSameOriginRequest(req)) {
@@ -42,7 +43,14 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const { username, password } = await req.json().catch(() => ({}));
+  const bodyRes = await readJsonWithLimit(req, 4096);
+  if (!bodyRes.ok) {
+    return NextResponse.json({ error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const { username, password } =
+    bodyRes.data && typeof bodyRes.data === "object"
+      ? (bodyRes.data as { username?: unknown; password?: unknown })
+      : {};
 
   const userOk =
     typeof username === "string" &&

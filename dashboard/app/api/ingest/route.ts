@@ -2,9 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { isValidApiKey } from "@/lib/auth";
 import { dispatchExternalAlerts } from "@/lib/alerts";
-import { ingestBatch } from "@/lib/db";
+import { CapacityError, ingestBatch } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
 import { ensureOfflineMonitorStarted } from "@/lib/offlineMonitor";
+import { readJsonWithLimit } from "@/lib/request";
 import {
   isValidDeviceId,
   isValidUnit,
@@ -79,12 +80,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "invalid json" }, { status: 400 });
+  const bodyRes = await readJsonWithLimit(req, 65_536);
+  if (!bodyRes.ok) {
+    return NextResponse.json({ error: bodyRes.error }, { status: bodyRes.status });
   }
+  const body = bodyRes.data;
 
   const parsed = ingestSchema.safeParse(body);
   if (!parsed.success) {
@@ -116,19 +116,27 @@ export async function POST(req: NextRequest) {
           },
         ];
 
-  const result = ingestBatch({
-    deviceId: data.device_id,
-    label: data.label,
-    rssiDbm: data.rssi_dbm ?? null,
-    batteryV: data.battery_v ?? null,
-    batteryPct: data.battery_pct ?? null,
-    powerMode: data.power_mode,
-    uptimeS: data.uptime_s ?? null,
-    lastRttMs: data.last_rtt_ms ?? null,
-    sampleAgeMs: data.sample_age_ms ?? null,
-    recordedAt: data.recorded_at,
-    items,
-  });
+  let result;
+  try {
+    result = ingestBatch({
+      deviceId: data.device_id,
+      label: data.label,
+      rssiDbm: data.rssi_dbm ?? null,
+      batteryV: data.battery_v ?? null,
+      batteryPct: data.battery_pct ?? null,
+      powerMode: data.power_mode,
+      uptimeS: data.uptime_s ?? null,
+      lastRttMs: data.last_rtt_ms ?? null,
+      sampleAgeMs: data.sample_age_ms ?? null,
+      recordedAt: data.recorded_at,
+      items,
+    });
+  } catch (err) {
+    if (err instanceof CapacityError) {
+      return NextResponse.json({ error: err.message }, { status: 429 });
+    }
+    throw err;
+  }
 
   readingBus.publish({
     type: "telemetry",

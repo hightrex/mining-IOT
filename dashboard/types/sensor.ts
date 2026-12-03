@@ -24,6 +24,7 @@ export interface SensorDefinition {
   calibrationNote: string;
   defaultThreshold?: SensorThresholdRule;
   step?: number;
+  warningMargin?: number;
 }
 
 export interface SensorReading {
@@ -224,6 +225,7 @@ export const SENSOR_REGISTRY: Record<string, SensorDefinition> = {
     calibrationNote: "I2C BMP280 (300–1100 hPa range; typical sea-level ~1013 hPa).",
     defaultThreshold: { enabled: false, op: "lte", value: 980 },
     step: 1,
+    warningMargin: 10,
   },
   ultrasonic_level: {
     type: "ultrasonic_level",
@@ -442,12 +444,29 @@ export function normalizeThresholds(raw: unknown): ThresholdConfig {
 export type HistoryWindow = "live" | "15m" | "1h" | "6h" | "24h" | "7d";
 
 /**
- * Returns the pre-alarm warning threshold (85% of trigger for positive `gte`
- * rules, +5% above trigger for positive `lte` rules).
+ * Returns the pre-alarm warning threshold. Uses `warningMargin` when specified
+ * (e.g., barometric pressure), an absolute hysteresis/default margin when
+ * `rule.value <= 0`, and otherwise 85% (`gte`) or +5% (`lte`) of trigger.
  */
-export function getWarningThreshold(rule?: SensorThresholdRule): number | null {
+export function getWarningThreshold(
+  rule?: SensorThresholdRule,
+  warningMargin?: number
+): number | null {
   if (!rule || !rule.enabled || rule.op === "eq") return null;
-  if (rule.value <= 0) return null;
+  if (warningMargin !== undefined && warningMargin > 0) {
+    return Number(
+      (rule.op === "lte"
+        ? rule.value + warningMargin
+        : rule.value - warningMargin
+      ).toFixed(1)
+    );
+  }
+  if (rule.value <= 0) {
+    const margin = (rule.hysteresis ?? 0) > 0 ? rule.hysteresis! : 2;
+    return Number(
+      (rule.op === "lte" ? rule.value + margin : rule.value - margin).toFixed(1)
+    );
+  }
   if (rule.op === "gte") return Number((rule.value * 0.85).toFixed(1));
   if (rule.op === "lte") return Number((rule.value * 1.05).toFixed(1));
   return null;
@@ -456,10 +475,11 @@ export function getWarningThreshold(rule?: SensorThresholdRule): number | null {
 export function isPreAlarmWarning(
   value: number,
   rule?: SensorThresholdRule,
-  isAlarm?: boolean
+  isAlarm?: boolean,
+  warningMargin?: number
 ): boolean {
   if (isAlarm) return false;
-  const warnLevel = getWarningThreshold(rule);
+  const warnLevel = getWarningThreshold(rule, warningMargin);
   if (warnLevel === null || !rule) return false;
   return rule.op === "lte" ? value <= warnLevel : value >= warnLevel;
 }

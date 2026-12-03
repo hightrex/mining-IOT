@@ -4,6 +4,7 @@ import { isValidApiKey } from "@/lib/auth";
 import { dispatchExternalAlerts } from "@/lib/alerts";
 import { markDeviceLinkState } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
+import { readJsonWithLimit } from "@/lib/request";
 import { isValidDeviceId } from "@/types/sensor";
 
 const statusSchema = z.object({
@@ -18,8 +19,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  const body = await req.json().catch(() => null);
-  const parsed = statusSchema.safeParse(body);
+  const bodyRes = await readJsonWithLimit(req, 4096);
+  if (!bodyRes.ok) {
+    return NextResponse.json({ error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const parsed = statusSchema.safeParse(bodyRes.data);
   if (!parsed.success) {
     return NextResponse.json(
       { error: "invalid payload", details: parsed.error.flatten() },
