@@ -13,7 +13,9 @@
  *   npm run mqtt-bridge
  *   MQTT_HOST=127.0.0.1 MQTT_PORT=1883 npm run mqtt-bridge
  */
+import fs from "fs";
 import net from "net";
+import tls from "tls";
 import { loadEnvLocal } from "../lib/envFile";
 import {
   buildConnectPacket,
@@ -109,6 +111,11 @@ export interface BridgeConfig {
   username?: string;
   password?: string;
   keepaliveSec?: number;
+  tls?: boolean;
+  caCertPath?: string;
+  clientCertPath?: string;
+  clientKeyPath?: string;
+  rejectUnauthorized?: boolean;
 }
 
 export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } {
@@ -139,16 +146,25 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
     process.env.MQTT_PASSWORD ??
     env.MQTT_PASSWORD;
   const keepaliveSec = overrides.keepaliveSec ?? 30;
+  const useTls = overrides.tls ?? (process.env.MQTT_TLS ?? env.MQTT_TLS) === "1";
+  const caCertPath = overrides.caCertPath ?? process.env.MQTT_CA_CERT ?? env.MQTT_CA_CERT;
+  const clientCertPath =
+    overrides.clientCertPath ?? process.env.MQTT_CLIENT_CERT ?? env.MQTT_CLIENT_CERT;
+  const clientKeyPath =
+    overrides.clientKeyPath ?? process.env.MQTT_CLIENT_KEY ?? env.MQTT_CLIENT_KEY;
+  const rejectUnauthorized =
+    overrides.rejectUnauthorized ??
+    (process.env.MQTT_REJECT_UNAUTHORIZED ?? env.MQTT_REJECT_UNAUTHORIZED) !== "0";
 
   if (!apiKey) {
-    console.error("INGEST_API_KEY not found in .env.local.");
+    console.error("INGEST_API_KEY not found in .env.local or .env.bridge.");
     process.exit(1);
   }
   const resolvedApiKey: string = apiKey;
 
   let stopped = false;
   let backoffMs = 1000;
-  let activeSocket: net.Socket | null = null;
+  let activeSocket: net.Socket | tls.TLSSocket | null = null;
   let reconnectTimer: NodeJS.Timeout | null = null;
 
   const MAX_QUEUE_PER_DEVICE = 64;
@@ -194,8 +210,10 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
   function connect() {
     if (stopped) return;
 
-    const client = net.createConnection({ host, port }, () => {
-      console.log(`Connected to MQTT broker ${host}:${port}, sending CONNECT...`);
+    const onConnected = () => {
+      console.log(
+        `Connected to MQTT broker ${host}:${port} (${useTls ? "TLS" : "TCP"}), sending CONNECT...`
+      );
       client.write(
         buildConnectPacket(
           `mine-dashboard-${process.pid}`,
@@ -204,7 +222,22 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
           keepaliveSec
         )
       );
-    });
+    };
+
+    const client: net.Socket | tls.TLSSocket = useTls
+      ? tls.connect(
+          {
+            host,
+            port,
+            ca: caCertPath ? fs.readFileSync(caCertPath) : undefined,
+            cert: clientCertPath ? fs.readFileSync(clientCertPath) : undefined,
+            key: clientKeyPath ? fs.readFileSync(clientKeyPath) : undefined,
+            rejectUnauthorized,
+            servername: host,
+          },
+          onConnected
+        )
+      : net.createConnection({ host, port }, onConnected);
     activeSocket = client;
 
     let rxBuffer = Buffer.alloc(0);

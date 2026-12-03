@@ -1,4 +1,6 @@
+import fs from "fs";
 import net from "net";
+import tls from "tls";
 import {
   buildConnectPacket,
   buildDisconnectPacket,
@@ -86,6 +88,13 @@ export async function publishRetainedMessages(
     username?: string;
     password?: string;
     timeoutMs?: number;
+    tls?: boolean;
+    caCertPath?: string;
+    ca?: string | Buffer;
+    clientCertPath?: string;
+    clientKeyPath?: string;
+    rejectUnauthorized?: boolean;
+    servername?: string;
   }
 ): Promise<{ published: boolean; reason?: string }> {
   if (messages.length === 0) return { published: true };
@@ -98,6 +107,12 @@ export async function publishRetainedMessages(
   const username = opts?.username ?? process.env.MQTT_USERNAME;
   const password = opts?.password ?? process.env.MQTT_PASSWORD;
   const timeoutMs = opts?.timeoutMs ?? 1200;
+  const useTls = opts?.tls ?? process.env.MQTT_TLS === "1";
+  const caCertPath = opts?.caCertPath ?? process.env.MQTT_CA_CERT;
+  const clientCertPath = opts?.clientCertPath ?? process.env.MQTT_CLIENT_CERT;
+  const clientKeyPath = opts?.clientKeyPath ?? process.env.MQTT_CLIENT_KEY;
+  const rejectUnauthorized =
+    opts?.rejectUnauthorized ?? process.env.MQTT_REJECT_UNAUTHORIZED !== "0";
 
   return new Promise((resolve) => {
     let settled = false;
@@ -108,13 +123,13 @@ export async function publishRetainedMessages(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (!published && !socket.destroyed) {
+      if (!published && socket && !socket.destroyed) {
         socket.destroy();
       }
       resolve(reason ? { published, reason } : { published });
     };
 
-    const socket = net.createConnection({ host, port }, () => {
+    const onConnected = () => {
       socket.write(
         buildConnectPacket(
           `mine-config-pub-${process.pid}-${Date.now()}`,
@@ -123,7 +138,36 @@ export async function publishRetainedMessages(
           10
         )
       );
-    });
+    };
+
+    let socket: net.Socket | tls.TLSSocket;
+    try {
+      if (useTls) {
+        const ca = opts?.ca ?? (caCertPath ? fs.readFileSync(caCertPath) : undefined);
+        const cert = clientCertPath ? fs.readFileSync(clientCertPath) : undefined;
+        const key = clientKeyPath ? fs.readFileSync(clientKeyPath) : undefined;
+        socket = tls.connect(
+          {
+            host,
+            port,
+            ca,
+            cert,
+            key,
+            rejectUnauthorized,
+            servername: opts?.servername ?? host,
+          },
+          onConnected
+        );
+      } else {
+        socket = net.createConnection({ host, port }, onConnected);
+      }
+    } catch (err) {
+      resolve({
+        published: false,
+        reason: err instanceof Error ? err.message : "tls_config_error",
+      });
+      return;
+    }
 
     const timer = setTimeout(() => {
       finish(false, "timeout");

@@ -18,6 +18,7 @@ firmware/*/secrets.h
 mosquitto/passwd
 *.env
 .env.local
+.env.bridge
 .env.*.local
 
 # OS / editor

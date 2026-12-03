@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import tls from "node:tls";
 import {
   buildConnectPacket,
   buildPubackPacket,
@@ -232,5 +237,88 @@ test("publishRetainedMessages resolves promptly if broker closes before CONNACK"
     assert.ok(Date.now() - start < 1000);
   } finally {
     server.close();
+  }
+});
+
+test("publishRetainedMessages supports TLS with trusted CA and rejects untrusted certificates", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mine-mqtt-tls-"));
+  const keyPath = path.join(dir, "server.key");
+  const certPath = path.join(dir, "server.crt");
+  execFileSync("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-nodes",
+    "-keyout",
+    keyPath,
+    "-out",
+    certPath,
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+    "-days",
+    "1",
+  ], { stdio: "ignore" });
+
+  const keyPem = fs.readFileSync(keyPath);
+  const certPem = fs.readFileSync(certPath);
+  const received: string[] = [];
+
+  const server = tls.createServer({ key: keyPem, cert: certPem }, (socket) => {
+    let rx = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      rx = Buffer.concat([rx, chunk]);
+      const { packets, remaining } = decodeMqttPackets(rx);
+      rx = Buffer.from(remaining);
+      for (const pkt of packets) {
+        if (pkt.type === 1) {
+          socket.write(Buffer.from([0x20, 0x02, 0x00, 0x00]));
+        } else if (pkt.type === 3) {
+          const pub = parsePublishBody(pkt.flags, pkt.body);
+          if (pub) {
+            received.push(pub.topic);
+            if (pub.packetId !== undefined) {
+              socket.write(buildPubackPacket(pub.packetId));
+            }
+          }
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as net.AddressInfo;
+
+  try {
+    const trusted = await publishRetainedMessages(
+      [{ topic: "mine/config/thresholds", payload: "{\"ok\":true}" }],
+      {
+        host: "127.0.0.1",
+        port: addr.port,
+        tls: true,
+        ca: certPem,
+        servername: "localhost",
+        timeoutMs: 2000,
+      }
+    );
+    assert.equal(trusted.published, true);
+    assert.deepEqual(received, ["mine/config/thresholds"]);
+
+    const untrusted = await publishRetainedMessages(
+      [{ topic: "mine/config/thresholds", payload: "{\"ok\":true}" }],
+      {
+        host: "127.0.0.1",
+        port: addr.port,
+        tls: true,
+        servername: "localhost",
+        timeoutMs: 2000,
+      }
+    );
+    assert.equal(untrusted.published, false);
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

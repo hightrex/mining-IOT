@@ -1,4 +1,7 @@
 # Mosquitto ACL for Mine Sensor Monitor
+# All authenticated clients may read the global threshold config topic.
+topic read mine/config/thresholds
+
 # Bridge service can subscribe to all node telemetry and LWT status topics.
 user mqtt-bridge
 topic read mine/+/telemetry
@@ -10,8 +13,7 @@ topic write mine/config/thresholds
 topic write mine/+/config
 
 # Each ESP32 node authenticates with username = <device_id> and may only
-# publish to its own telemetry/status topics and read global or its own config.
+# publish to its own telemetry/status topics and read its own config.
 pattern write mine/%u/telemetry
 pattern write mine/%u/status
-pattern read mine/config/thresholds
 pattern read mine/%u/config

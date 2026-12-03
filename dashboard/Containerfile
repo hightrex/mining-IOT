@@ -12,7 +12,9 @@ COPY package.json package-lock.json ./
 RUN npm ci
 
 COPY . .
-RUN npm run build
+RUN npm run build \
+ && npx tsc --noEmit false --rootDir . --outDir dist-bridge --module commonjs --moduleResolution node --target ES2020 --esModuleInterop --skipLibCheck --strict scripts/mqtt-bridge.ts \
+ && npm prune --omit=dev
 
 FROM docker.io/library/node:20-bookworm-slim AS runner
 
@@ -23,15 +25,12 @@ ENV HOSTNAME=0.0.0.0
 
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/next.config.js ./next.config.js
-COPY --from=builder /app/tsconfig.json ./tsconfig.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/.next ./.next
-COPY --from=builder /app/lib ./lib
-COPY --from=builder /app/scripts ./scripts
-COPY --from=builder /app/types ./types
+COPY --from=builder /app/dist-bridge ./dist-bridge
 
-RUN mkdir -p /app/data && chown -R node:node /app
+RUN mkdir -p /app/data && chown node:node /app/data
 USER node
 
 EXPOSE 3000
-CMD ["npm", "start"]
+CMD ["./node_modules/.bin/next", "start"]

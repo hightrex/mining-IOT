@@ -1,4 +1,6 @@
 node_modules/
 .next/
+dist-bridge/
 data/*.db*
 .env.local
+.env.bridge

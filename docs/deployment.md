@@ -145,37 +145,49 @@ npm run db:reset             # Clear all readings, devices, and events
    WantedBy=multi-user.target
    ```
 
-3. Place **Caddy** or **Nginx** in front of `localhost:3000` for HTTPS/TLS termination (required so dashboard session cookies and SSE streams are encrypted on shared networks).
+3. Place **Caddy** or **Nginx** in front of `localhost:3000` for HTTPS/TLS termination (required so dashboard session cookies and SSE streams are encrypted on shared networks). Forward `X-Forwarded-Proto: https` (or set `FORCE_SECURE_COOKIE=1` in `dashboard/.env.local`) so `mom_session` is issued with the `Secure` attribute.
 
 ---
 
 ## 5. Containerized Stack (Fedora Podman / Docker Compose)
 
-The repository includes [compose.yml](../compose.yml), [dashboard/Containerfile](../dashboard/Containerfile), and [mosquitto/mosquitto.conf](../mosquitto/mosquitto.conf) to run **Mosquitto + Next.js Dashboard + MQTT Bridge** together with persistent volumes (`mosquitto_data` and `dashboard_data`).
+The repository includes [compose.yml](../compose.yml), [dashboard/Containerfile](../dashboard/Containerfile), and [mosquitto/mosquitto.conf](../mosquitto/mosquitto.conf) to run **Mosquitto + Next.js Dashboard + MQTT Bridge** with read-only root filesystems, dropped capabilities, and least-privilege secret separation.
 
 1. Ensure `dashboard/.env.local` exists (copied from `dashboard/.env.example`) with `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_BRIDGE_USERNAME`, and `MQTT_BRIDGE_PASSWORD` set.
-2. Generate `mosquitto/passwd` (mounted read-only by `compose.yml` alongside `mosquitto/acl`):
+2. Create `dashboard/.env.bridge` (copied from [dashboard/.env.bridge.example](../dashboard/.env.bridge.example)) containing **only** `INGEST_API_KEY`, `MQTT_BRIDGE_USERNAME`, and `MQTT_BRIDGE_PASSWORD` so `mqtt-bridge` never receives `SESSION_SECRET` or `DASHBOARD_PASS`.
+3. Generate `mosquitto/passwd` (mounted read-only by `compose.yml` alongside `mosquitto/acl`):
    ```bash
    mosquitto_passwd -c -b mosquitto/passwd dashboard "<dashboard-mqtt-pass>"
    mosquitto_passwd -b mosquitto/passwd mqtt-bridge "<bridge-mqtt-pass>"
    mosquitto_passwd -b mosquitto/passwd esp32-mine-01 "<node-mqtt-pass>"
    ```
    *(If `mosquitto_passwd` isn't installed on the host, you can run `podman run --rm -v ./mosquitto:/m:Z docker.io/library/eclipse-mosquitto:2 mosquitto_passwd -c -b /m/passwd dashboard "<pass>"`.)*
-3. Start the full stack on Fedora using `podman compose` (or `podman-compose` / `docker compose`):
+4. Start the full stack on Fedora using `podman compose` (or `podman-compose` / `docker compose`):
    ```bash
    podman-compose -f compose.yml up -d --build
    # or with Podman 5's compose plugin / Docker:
    # podman compose -f compose.yml up -d --build
    ```
-4. Open Fedora's firewall ports if ESP32 nodes connect from your LAN:
+5. Open Fedora's firewall ports if ESP32 nodes connect from your LAN:
    ```bash
    sudo firewall-cmd --add-port=1883/tcp --add-port=3000/tcp --permanent
    sudo firewall-cmd --reload
    ```
-5. Useful commands:
+6. Useful commands:
    ```bash
    podman-compose -f compose.yml ps
    podman-compose -f compose.yml logs -f mqtt-bridge dashboard
    podman-compose -f compose.yml down   # preserves SQLite & Mosquitto volumes
    ```
    *(Note: [compose.yml](../compose.yml) mounts `mosquitto.conf` with `:ro,Z` for Fedora SELinux compatibility.)*
+
+---
+
+## 6. Production Field Hardening (MQTTS + mTLS & ESP32 Secure Boot)
+
+1. **MQTTS (TLS 1.3 + Mutual TLS on `:8883`):**
+   * Use [mosquitto/mosquitto.tls.conf.example](../mosquitto/mosquitto.tls.conf.example) as a starting point with your site CA, broker cert, and per-node client certificates (`CN=<device_id>`).
+   * Set `MQTT_TLS=1`, `MQTT_PORT=8883`, `MQTT_CA_CERT`, `MQTT_CLIENT_CERT`, and `MQTT_CLIENT_KEY` on `dashboard` and `mqtt-bridge`.
+   * Set `#define ENABLE_MQTT_TLS 1` in `firmware/mine_sensor_mqtt/mine_sensor_mqtt.ino` and define `MQTT_CA_CERT` (plus optional `MQTT_CLIENT_CERT` / `MQTT_CLIENT_KEY`) in `firmware/secrets.h`.
+2. **ESP32 Hardware Security (Field Nodes):**
+   * Enable **ESP32 Secure Boot v2** and **Flash Encryption** via `idf.py` / `espefuse.py` before deploying nodes to the field so Wi-Fi credentials, mTLS private keys, and LittleFS queues cannot be extracted over UART.

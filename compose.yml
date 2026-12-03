@@ -3,6 +3,19 @@ services:
     image: docker.io/library/eclipse-mosquitto:2
     container_name: mine-mosquitto
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 256m
+    pids_limit: 128
     ports:
       - "1883:1883"
     volumes:
@@ -22,6 +35,15 @@ services:
       dockerfile: Containerfile
     container_name: mine-dashboard
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    pids_limit: 256
     ports:
       - "3000:3000"
     env_file:
@@ -56,10 +78,19 @@ services:
       context: ./dashboard
       dockerfile: Containerfile
     container_name: mine-mqtt-bridge
-    command: ["npm", "run", "mqtt-bridge"]
+    command: ["node", "dist-bridge/scripts/mqtt-bridge.js"]
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 256m
+    pids_limit: 128
     env_file:
-      - ./dashboard/.env.local
+      - ./dashboard/.env.bridge
     environment:
       MQTT_HOST: mosquitto
       MQTT_PORT: "1883"

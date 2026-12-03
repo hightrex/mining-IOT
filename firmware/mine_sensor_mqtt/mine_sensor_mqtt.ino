@@ -19,7 +19,13 @@
  * - DHT sensor library (by Adafruit)
  */
 
+// Set to 1 to connect over MQTTS (TLS 1.2/1.3, port 8883) with MQTT_CA_CERT in secrets.h
+#define ENABLE_MQTT_TLS 0
+
 #include <WiFi.h>
+#if ENABLE_MQTT_TLS
+  #include <WiFiClientSecure.h>
+#endif
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <LittleFS.h>
@@ -124,7 +130,11 @@ EdgeRule activeRules[4] = {
 bool hasDeviceConfigOverride = false;
 
 DHT dht(DHTPIN, DHTTYPE);
+#if ENABLE_MQTT_TLS
+WiFiClientSecure wifiClient;
+#else
 WiFiClient wifiClient;
+#endif
 PubSubClient mqtt(wifiClient);
 
 volatile uint32_t vibrationEdgeCount = 0;
@@ -689,6 +699,18 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+#if ENABLE_MQTT_TLS
+  #ifdef MQTT_CA_CERT
+  wifiClient.setCACert(MQTT_CA_CERT);
+  #endif
+  #ifdef MQTT_CLIENT_CERT
+  wifiClient.setCertificate(MQTT_CLIENT_CERT);
+  #endif
+  #ifdef MQTT_CLIENT_KEY
+  wifiClient.setPrivateKey(MQTT_CLIENT_KEY);
+  #endif
+#endif
 
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt.setBufferSize(2048);
