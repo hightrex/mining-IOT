@@ -1,0 +1,56 @@
+# =============================================================================
+# Podman Quadlet: Hardened Mining IoT Edge MQTT Broker (Eclipse Mosquitto 2)
+# Location (rootless): ~/.config/containers/systemd/mqtt-broker.container
+# Generated unit:      mqtt-broker.service
+# =============================================================================
+
+[Unit]
+Description=Mining IoT Edge MQTT Broker (Eclipse Mosquitto)
+Documentation=https://mosquitto.org/documentation/
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=iot-mqtt-broker
+
+# Fully-qualified registry image required for podman auto-update
+Image=docker.io/library/eclipse-mosquitto:2
+AutoUpdate=registry
+
+# Map host user directly to Mosquitto's UID/GID (1883) so bind-mounted files
+# stay owned by the host user without requiring root chown inside the container
+UserNS=keep-id:uid=1883,gid=1883
+User=1883
+Group=1883
+
+# Persistent config & data volumes with private SELinux relabeling (:Z) for Fedora
+Volume=%h/.config/iot-mqtt/config:/mosquitto/config:ro,Z
+Volume=%h/.local/share/iot-mqtt/data:/mosquitto/data:Z
+
+# Default to loopback-only; bind to a specific sensor VLAN IP on field gateways when ready
+PublishPort=127.0.0.1:1883:1883
+
+# Edge runtime hardening
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Tmpfs=/tmp:rw,noexec,nosuid,size=16m
+PidsLimit=128
+Memory=256m
+
+# Healthcheck enables automatic rollback with `podman auto-update` if a new image fails
+HealthCmd=nc -z 127.0.0.1 1883 || exit 1
+HealthInterval=15s
+HealthTimeout=3s
+HealthRetries=3
+HealthStartPeriod=5s
+
+[Service]
+# Self-healing policy to survive sudden power loss or crashes in field gateways
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+
+[Install]
+# Start automatically on boot when loginctl enable-linger is active
+WantedBy=default.target

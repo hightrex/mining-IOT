@@ -1,0 +1,5 @@
+# Prevent accidental commit of generated secrets or runtime state
+mosquitto/config/passwd
+mosquitto/data/*
+!mosquitto/data/.gitkeep
+*.env

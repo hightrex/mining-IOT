@@ -1,0 +1,14 @@
+# =============================================================================
+# Mining IoT Least-Privilege Topic Access Control List (ACL)
+# =============================================================================
+
+# Field sensor nodes: WRITE-ONLY to sensor telemetry & status topics.
+# Compromised field hardware cannot subscribe/snoop on other nodes or gateway topics.
+user sensor-node
+topic write mine/sensors/+/telemetry
+topic write mine/sensors/+/status
+
+# Local edge collector / bridge service: READ telemetry, READ/WRITE gateway state.
+user edge-collector
+topic read mine/sensors/#
+topic readwrite mine/gateway/#
