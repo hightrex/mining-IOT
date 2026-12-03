@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useMemo } from "react";
 import {
   LineChart,
   Line,
@@ -10,9 +10,11 @@ import {
   ResponsiveContainer,
   CartesianGrid,
   ReferenceLine,
+  Legend,
 } from "recharts";
 import {
   getSensorMeta,
+  getWarningThreshold,
   type SensorReading,
   type SensorType,
   type ThresholdConfig,
@@ -24,6 +26,15 @@ interface ReadingChartProps {
   thresholds: ThresholdConfig;
 }
 
+const SERIES_COLORS = [
+  "#3ecf8e",
+  "#38bdf8",
+  "#f5a623",
+  "#c084fc",
+  "#fb7185",
+  "#a3e635",
+];
+
 export function ReadingChart({ sensorType, history, thresholds }: ReadingChartProps) {
   const [smoothed, setSmoothed] = useState(false);
   const meta = getSensorMeta(sensorType, history[0]?.unit);
@@ -31,6 +42,72 @@ export function ReadingChart({ sensorType, history, thresholds }: ReadingChartPr
   const limit =
     rule?.enabled && meta.kind === "numeric" ? rule.value : null;
   const opSymbol = rule?.op === "lte" ? "≤" : "≥";
+  const warnLimit =
+    meta.kind === "numeric" ? getWarningThreshold(rule) : null;
+  const hyst = rule?.hysteresis ?? 0;
+  const hystValue =
+    limit !== null && hyst > 0
+      ? rule?.op === "lte"
+        ? limit + hyst
+        : limit - hyst
+      : null;
+
+  const { deviceIds, chartData } = useMemo(() => {
+    const sorted = [...history].sort(
+      (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.id - b.id
+    );
+    const ids = Array.from(new Set(sorted.map((r) => r.deviceId))).sort();
+    const firstMs = sorted[0] ? Date.parse(sorted[0].timestamp) : 0;
+    const lastMs = sorted[sorted.length - 1]
+      ? Date.parse(sorted[sorted.length - 1]!.timestamp)
+      : 0;
+    const multiDaySpan = lastMs - firstMs > 12 * 60 * 60 * 1000;
+
+    // Compute per-device 5-point moving average without mixing across devices.
+    const perDeviceWindow = new Map<string, number[]>();
+    const rows: Array<Record<string, string | number>> = [];
+    let currentBucketMs: number | null = null;
+    let currentRow: Record<string, string | number> | null = null;
+
+    for (const r of sorted) {
+      let val = r.value;
+      if (smoothed && meta.kind === "numeric") {
+        const win = perDeviceWindow.get(r.deviceId) ?? [];
+        win.push(r.value);
+        if (win.length > 5) win.shift();
+        perDeviceWindow.set(r.deviceId, win);
+        val = Number((win.reduce((sum, x) => sum + x, 0) / win.length).toFixed(2));
+      }
+
+      const d = new Date(r.timestamp);
+      const timeLabel = multiDaySpan
+        ? d.toLocaleString([], {
+            month: "numeric",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+          })
+        : d.toLocaleTimeString();
+
+      const bucketMs = Math.floor(Date.parse(r.timestamp) / 1000) * 1000;
+      if (
+        currentRow !== null &&
+        currentBucketMs === bucketMs &&
+        currentRow[r.deviceId] === undefined
+      ) {
+        currentRow[r.deviceId] = val;
+      } else {
+        currentBucketMs = bucketMs;
+        currentRow = {
+          time: timeLabel,
+          [r.deviceId]: val,
+        };
+        rows.push(currentRow);
+      }
+    }
+
+    return { deviceIds: ids, chartData: rows };
+  }, [history, smoothed, meta.kind]);
 
   if (history.length === 0) {
     return (
@@ -41,26 +118,16 @@ export function ReadingChart({ sensorType, history, thresholds }: ReadingChartPr
     );
   }
 
-  const data = history.map((r, idx) => {
-    let val = r.value;
-    if (smoothed && meta.kind === "numeric") {
-      const start = Math.max(0, idx - 4);
-      const slice = history.slice(start, idx + 1);
-      val = Number(
-        (slice.reduce((sum, item) => sum + item.value, 0) / slice.length).toFixed(2)
-      );
-    }
-    return {
-      time: new Date(r.timestamp).toLocaleTimeString(),
-      value: val,
-    };
-  });
-
   return (
     <div className="rounded-lg border border-panel-border bg-panel-surface p-4">
       <div className="mb-2 flex items-center justify-between">
         <h4 className="text-sm font-medium text-slate-300">{meta.label} — history</h4>
         <div className="flex items-center gap-2">
+          {warnLimit !== null && (
+            <span className="text-[11px] text-status-warn/80">
+              Warn: {opSymbol} {warnLimit}
+            </span>
+          )}
           {limit !== null && (
             <span className="text-[11px] text-status-alarm/80">
               Limit: {opSymbol} {limit}
@@ -83,7 +150,7 @@ export function ReadingChart({ sensorType, history, thresholds }: ReadingChartPr
       </div>
 
       <ResponsiveContainer width="100%" height={200}>
-        <LineChart data={data}>
+        <LineChart data={chartData}>
           <CartesianGrid strokeDasharray="3 3" stroke="#2a3339" />
           <XAxis dataKey="time" tick={{ fontSize: 10, fill: "#64748b" }} minTickGap={30} />
           <YAxis tick={{ fontSize: 10, fill: "#64748b" }} />
@@ -94,16 +161,31 @@ export function ReadingChart({ sensorType, history, thresholds }: ReadingChartPr
               fontSize: 12,
             }}
           />
+          {deviceIds.length > 1 && (
+            <Legend wrapperStyle={{ fontSize: 11, color: "#94a3b8" }} />
+          )}
+          {warnLimit !== null && (
+            <ReferenceLine y={warnLimit} stroke="#f5a623" strokeDasharray="3 3" strokeOpacity={0.65} />
+          )}
           {limit !== null && (
             <ReferenceLine y={limit} stroke="#e5484d" strokeDasharray="4 4" />
           )}
-          <Line
-            type={meta.kind === "boolean" ? "stepAfter" : "monotone"}
-            dataKey="value"
-            stroke="#3ecf8e"
-            dot={false}
-            strokeWidth={2}
-          />
+          {hystValue !== null && (
+            <ReferenceLine y={hystValue} stroke="#38bdf8" strokeDasharray="2 4" strokeOpacity={0.6} />
+          )}
+          {deviceIds.map((devId, idx) => (
+            <Line
+              key={devId}
+              type={meta.kind === "boolean" ? "stepAfter" : "monotone"}
+              dataKey={devId}
+              name={devId}
+              stroke={SERIES_COLORS[idx % SERIES_COLORS.length]}
+              connectNulls
+              dot={false}
+              strokeWidth={2}
+              isAnimationActive={false}
+            />
+          ))}
         </LineChart>
       </ResponsiveContainer>
     </div>

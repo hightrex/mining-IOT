@@ -74,7 +74,7 @@ export function FleetPanel({
   if (devices.length === 0) {
     return (
       <section className="mb-6 rounded-lg border border-panel-border bg-panel-surface p-4 text-xs text-slate-400">
-        Fleet telemetry: No ESP32 nodes registered yet. Connect via Wi-Fi (<code className="text-slate-200">mine_sensor.ino</code>) or USB (<code className="text-slate-200">npm run bridge</code>).
+        Fleet telemetry: No ESP32 nodes registered yet. Connect via MQTT (<code className="text-slate-200">mine_sensor_mqtt.ino</code> + <code className="text-slate-200">npm run mqtt-bridge</code>), Wi-Fi HTTP (<code className="text-slate-200">mine_sensor.ino</code>), or USB (<code className="text-slate-200">npm run bridge</code>).
       </section>
     );
   }

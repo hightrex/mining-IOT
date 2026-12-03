@@ -1,14 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { isDashboardRequestAuthenticated, isValidApiKey } from "@/lib/auth";
-import { getThresholds, updateThresholds } from "@/lib/db";
+import {
+  clearDeviceThresholds,
+  getDeviceThresholdOverrides,
+  getGlobalThresholds,
+  getThresholds,
+  updateThresholds,
+} from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
+import { publishThresholdConfigs } from "@/lib/mqttPublisher";
 import { isValidSensorType } from "@/types/sensor";
 
 const ruleSchema = z.object({
   enabled: z.boolean(),
   op: z.enum(["gte", "lte", "eq"]),
   value: z.number().finite().min(-10000).max(100000),
+  hysteresis: z.number().finite().min(0).max(10000).optional(),
+  debounceCount: z.number().int().min(1).max(20).optional(),
 });
 
 const legacyThresholdSchema = z.object({
@@ -25,7 +34,22 @@ const dynamicThresholdSchema = z
     "invalid sensor_type key in thresholds"
   );
 
-const thresholdPayloadSchema = z.union([dynamicThresholdSchema, legacyThresholdSchema]);
+const scopedThresholdSchema = z
+  .object({
+    scope: z.string().min(1).max(64).default("global"),
+    clearOverride: z.boolean().optional(),
+    thresholds: dynamicThresholdSchema.optional(),
+  })
+  .refine(
+    (obj) => obj.clearOverride === true || obj.thresholds !== undefined,
+    "thresholds required unless clearOverride is true"
+  );
+
+const thresholdPayloadSchema = z.union([
+  scopedThresholdSchema,
+  dynamicThresholdSchema,
+  legacyThresholdSchema,
+]);
 
 export async function GET(req: NextRequest) {
   const authed =
@@ -34,7 +58,12 @@ export async function GET(req: NextRequest) {
   if (!authed) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
-  return NextResponse.json({ thresholds: getThresholds() });
+  const deviceId = req.nextUrl.searchParams.get("deviceId") || undefined;
+  return NextResponse.json({
+    thresholds: getThresholds(deviceId),
+    globalThresholds: getGlobalThresholds(),
+    deviceOverrides: getDeviceThresholdOverrides(),
+  });
 }
 
 export async function PUT(req: NextRequest) {
@@ -51,8 +80,46 @@ export async function PUT(req: NextRequest) {
     );
   }
 
-  const thresholds = updateThresholds(parsed.data);
-  readingBus.publish({ type: "thresholds", thresholds });
+  let scope = "global";
+  let effectiveThresholds;
+  let clearedDeviceId: string | undefined;
 
-  return NextResponse.json({ ok: true, thresholds });
+  if ("scope" in parsed.data && typeof parsed.data.scope === "string") {
+    scope = parsed.data.scope.trim() || "global";
+    if (parsed.data.clearOverride && scope !== "global") {
+      effectiveThresholds = clearDeviceThresholds(scope);
+      clearedDeviceId = scope;
+    } else {
+      effectiveThresholds = updateThresholds(
+        parsed.data.thresholds ?? {},
+        scope === "global" ? undefined : scope
+      );
+    }
+  } else {
+    effectiveThresholds = updateThresholds(parsed.data);
+  }
+
+  const globalThresholds = getGlobalThresholds();
+  const deviceOverrides = getDeviceThresholdOverrides();
+
+  readingBus.publish({
+    type: "thresholds",
+    thresholds: globalThresholds,
+    deviceOverrides,
+  });
+
+  const mqttRes = await publishThresholdConfigs(
+    globalThresholds,
+    deviceOverrides,
+    clearedDeviceId
+  );
+
+  return NextResponse.json({
+    ok: true,
+    scope,
+    thresholds: effectiveThresholds,
+    globalThresholds,
+    deviceOverrides,
+    mqttPublished: mqttRes.published,
+  });
 }

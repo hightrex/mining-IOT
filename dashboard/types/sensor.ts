@@ -8,9 +8,12 @@ export interface SensorThresholdRule {
   enabled: boolean;
   op: ThresholdOp;
   value: number;
+  hysteresis?: number;
+  debounceCount?: number;
 }
 
 export type ThresholdConfig = Record<string, SensorThresholdRule>;
+export type DeviceThresholdOverrides = Record<string, ThresholdConfig>;
 
 export interface SensorDefinition {
   type: SensorType;
@@ -98,6 +101,8 @@ export interface IngestPayload {
   readings?: IngestReadingItem[];
 }
 
+export type AlarmAckMap = Record<string, string>;
+
 export type StreamPacket =
   | {
       type: "telemetry";
@@ -110,8 +115,13 @@ export type StreamPacket =
       event: AuditEvent;
     }
   | {
+      type: "ack";
+      acks: AlarmAckMap;
+    }
+  | {
       type: "thresholds";
       thresholds: ThresholdConfig;
+      deviceOverrides?: DeviceThresholdOverrides;
     };
 
 export const SENSOR_TYPE_REGEX = /^[a-z0-9][a-z0-9_]{1,31}$/;
@@ -327,6 +337,45 @@ export function getDefaultThresholds(): ThresholdConfig {
   return defaults;
 }
 
+export function normalizeThresholdRuleMap(raw: unknown): ThresholdConfig {
+  const result: ThresholdConfig = {};
+  if (!raw || typeof raw !== "object") return result;
+
+  const obj = raw as Record<string, unknown>;
+  for (const [key, val] of Object.entries(obj)) {
+    if (!isValidSensorType(key)) continue;
+    if (!val || typeof val !== "object") continue;
+    const candidate = val as Record<string, unknown>;
+    const enabled =
+      typeof candidate.enabled === "boolean" ? candidate.enabled : true;
+    const op: ThresholdOp =
+      candidate.op === "lte" || candidate.op === "eq" || candidate.op === "gte"
+        ? candidate.op
+        : SENSOR_REGISTRY[key]?.kind === "boolean"
+        ? "eq"
+        : "gte";
+    const numVal = Number(candidate.value);
+    if (!Number.isFinite(numVal)) continue;
+
+    const rule: SensorThresholdRule = { enabled, op, value: numVal };
+    if (op !== "eq" && candidate.hysteresis !== undefined) {
+      const hyst = Number(candidate.hysteresis);
+      if (Number.isFinite(hyst) && hyst >= 0) {
+        rule.hysteresis = hyst;
+      }
+    }
+    if (candidate.debounceCount !== undefined) {
+      const deb = Math.floor(Number(candidate.debounceCount));
+      if (Number.isFinite(deb) && deb >= 1) {
+        rule.debounceCount = Math.min(deb, 20);
+      }
+    }
+    result[key] = rule;
+  }
+
+  return result;
+}
+
 /**
  * Normalizes both legacy flat threshold objects ({ temperatureMax, ... })
  * and the dynamic ThresholdConfig map into a clean ThresholdConfig.
@@ -351,23 +400,30 @@ export function normalizeThresholds(raw: unknown): ThresholdConfig {
     result.vibration = { enabled: obj.vibrationAlarm, op: "eq", value: 1 };
   }
 
-  for (const [key, val] of Object.entries(obj)) {
-    if (!isValidSensorType(key)) continue;
-    if (!val || typeof val !== "object") continue;
-    const candidate = val as Record<string, unknown>;
-    const enabled =
-      typeof candidate.enabled === "boolean" ? candidate.enabled : true;
-    const op: ThresholdOp =
-      candidate.op === "lte" || candidate.op === "eq" || candidate.op === "gte"
-        ? candidate.op
-        : SENSOR_REGISTRY[key]?.kind === "boolean"
-        ? "eq"
-        : "gte";
-    const numVal = Number(candidate.value);
-    if (Number.isFinite(numVal)) {
-      result[key] = { enabled, op, value: numVal };
-    }
-  }
+  return { ...result, ...normalizeThresholdRuleMap(obj) };
+}
 
-  return result;
+export type HistoryWindow = "live" | "15m" | "1h" | "6h" | "24h" | "7d";
+
+/**
+ * Returns the pre-alarm warning threshold (85% of trigger for positive `gte`
+ * rules, +5% above trigger for positive `lte` rules).
+ */
+export function getWarningThreshold(rule?: SensorThresholdRule): number | null {
+  if (!rule || !rule.enabled || rule.op === "eq") return null;
+  if (rule.value <= 0) return null;
+  if (rule.op === "gte") return Number((rule.value * 0.85).toFixed(1));
+  if (rule.op === "lte") return Number((rule.value * 1.05).toFixed(1));
+  return null;
+}
+
+export function isPreAlarmWarning(
+  value: number,
+  rule?: SensorThresholdRule,
+  isAlarm?: boolean
+): boolean {
+  if (isAlarm) return false;
+  const warnLevel = getWarningThreshold(rule);
+  if (warnLevel === null || !rule) return false;
+  return rule.op === "lte" ? value <= warnLevel : value >= warnLevel;
 }

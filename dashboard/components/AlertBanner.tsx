@@ -3,29 +3,70 @@
 import {
   getSensorMeta,
   type DeviceTelemetry,
+  type DeviceThresholdOverrides,
   type SensorReading,
   type ThresholdConfig,
 } from "@/types/sensor";
 
 interface AlertBannerProps {
-  activeAlarms: SensorReading[];
+  unacknowledgedAlarms: SensorReading[];
+  acknowledgedAlarms: SensorReading[];
   offlineDevices: DeviceTelemetry[];
   lowBatteryDevices: DeviceTelemetry[];
   thresholds: ThresholdConfig;
+  deviceOverrides?: DeviceThresholdOverrides;
+  nowMs: number;
   onAcknowledge: () => Promise<void>;
   acknowledging: boolean;
 }
 
+function formatAlarmList(
+  alarms: SensorReading[],
+  thresholds: ThresholdConfig,
+  deviceOverrides?: DeviceThresholdOverrides
+): string {
+  return alarms
+    .map((r) => {
+      const meta = getSensorMeta(r.sensorType, r.unit);
+      const val =
+        meta.kind === "boolean"
+          ? "Detected"
+          : `${r.value.toFixed(1)} ${r.unit}`;
+      const rule =
+        deviceOverrides?.[r.deviceId]?.[r.sensorType] ?? thresholds[r.sensorType];
+      const limit =
+        meta.kind === "boolean"
+          ? "Event"
+          : rule?.enabled
+          ? `${rule.op === "lte" ? "≤" : "≥"} ${rule.value} ${r.unit}`
+          : "Edge alarm";
+      return `${r.deviceId} · ${meta.label}: ${val} (limit ${limit})`;
+    })
+    .join("  |  ");
+}
+
+function formatOfflineDevice(d: DeviceTelemetry, nowMs: number): string {
+  const ageSec = Math.max(0, Math.floor((nowMs - Date.parse(d.lastSeen)) / 1000));
+  if (d.linkState === "offline" && ageSec < 60) {
+    return `${d.deviceId} (LWT disconnect)`;
+  }
+  return `${d.deviceId} (${ageSec}s silent)`;
+}
+
 export function AlertBanner({
-  activeAlarms,
+  unacknowledgedAlarms,
+  acknowledgedAlarms,
   offlineDevices,
   lowBatteryDevices,
   thresholds,
+  deviceOverrides,
+  nowMs,
   onAcknowledge,
   acknowledging,
 }: AlertBannerProps) {
   if (
-    activeAlarms.length === 0 &&
+    unacknowledgedAlarms.length === 0 &&
+    acknowledgedAlarms.length === 0 &&
     offlineDevices.length === 0 &&
     lowBatteryDevices.length === 0
   ) {
@@ -34,7 +75,7 @@ export function AlertBanner({
 
   return (
     <div className="mb-6 space-y-2">
-      {activeAlarms.length > 0 && (
+      {unacknowledgedAlarms.length > 0 && (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-alarm/60 bg-status-alarm/15 px-4 py-3 text-sm"
@@ -43,26 +84,10 @@ export function AlertBanner({
             <span className="mt-1.5 h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-status-alarm" />
             <div>
               <p className="font-semibold text-status-alarm">
-                THRESHOLD ALARM ACTIVE ({activeAlarms.length})
+                THRESHOLD ALARM ACTIVE ({unacknowledgedAlarms.length})
               </p>
               <p className="text-xs text-slate-200">
-                {activeAlarms
-                  .map((r) => {
-                    const meta = getSensorMeta(r.sensorType, r.unit);
-                    const val =
-                      meta.kind === "boolean"
-                        ? "Detected"
-                        : `${r.value.toFixed(1)} ${r.unit}`;
-                    const rule = thresholds[r.sensorType];
-                    const limit =
-                      meta.kind === "boolean"
-                        ? "Event"
-                        : rule?.enabled
-                        ? `${rule.op === "lte" ? "≤" : "≥"} ${rule.value} ${r.unit}`
-                        : "Edge alarm";
-                    return `${r.deviceId} · ${meta.label}: ${val} (limit ${limit})`;
-                  })
-                  .join("  |  ")}
+                {formatAlarmList(unacknowledgedAlarms, thresholds, deviceOverrides)}
               </p>
             </div>
           </div>
@@ -77,11 +102,29 @@ export function AlertBanner({
         </div>
       )}
 
+      {acknowledgedAlarms.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-warn/40 bg-status-warn/10 px-4 py-2.5 text-xs">
+          <div className="flex items-start gap-2.5">
+            <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-status-warn" />
+            <div>
+              <p className="font-semibold text-status-warn">
+                ALARM ACKNOWLEDGED — MONITORING ({acknowledgedAlarms.length})
+              </p>
+              <p className="text-slate-300">
+                {formatAlarmList(acknowledgedAlarms, thresholds, deviceOverrides)}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {(offlineDevices.length > 0 || lowBatteryDevices.length > 0) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warn/50 bg-status-warn/10 px-4 py-2.5 text-xs text-status-warn">
           <span>
             {offlineDevices.length > 0 &&
-              `Node offline (>60s silent): ${offlineDevices.map((d) => d.deviceId).join(", ")}`}
+              `Node offline: ${offlineDevices
+                .map((d) => formatOfflineDevice(d, nowMs))
+                .join(", ")}`}
             {offlineDevices.length > 0 && lowBatteryDevices.length > 0 && "  |  "}
             {lowBatteryDevices.length > 0 &&
               `Low battery (<20%): ${lowBatteryDevices

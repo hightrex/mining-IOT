@@ -277,4 +277,4 @@ This is already more than many portfolio projects show.
 - [ ] GET returns the inserted reading
 - [ ] A file `data/readings.db` appears after the first POST
 
-When all boxes are ticked → go to [04-phase3-ui.md](04-phase3-ui.md)
+When all boxes are ticked → go to [05-phase4-connect.md](05-phase4-connect.md) (or [deployment.md](deployment.md) for the full dashboard & MQTT setup).

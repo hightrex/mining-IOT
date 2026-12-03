@@ -4,13 +4,17 @@ import fs from "fs";
 import {
   getDefaultThresholds,
   getSensorMeta,
+  normalizeThresholdRuleMap,
   normalizeThresholds,
+  type AlarmAckMap,
   type AuditEvent,
   type AuditEventType,
   type DeviceStatus,
   type DeviceTelemetry,
+  type DeviceThresholdOverrides,
   type PowerMode,
   type SensorReading,
+  type SensorThresholdRule,
   type SensorType,
   type ThresholdConfig,
 } from "@/types/sensor";
@@ -41,6 +45,12 @@ db.exec(`
     ON readings (sensor_type, id DESC);
   CREATE INDEX IF NOT EXISTS idx_readings_device_sensor
     ON readings (device_id, sensor_type, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_readings_timestamp
+    ON readings (timestamp DESC);
+  CREATE INDEX IF NOT EXISTS idx_readings_sensor_ts
+    ON readings (sensor_type, timestamp DESC);
+  CREATE INDEX IF NOT EXISTS idx_readings_device_sensor_ts
+    ON readings (device_id, sensor_type, timestamp DESC);
 
   CREATE TABLE IF NOT EXISTS devices (
     device_id     TEXT PRIMARY KEY,
@@ -68,6 +78,8 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_events_id_desc
     ON events (id DESC);
+  CREATE INDEX IF NOT EXISTS idx_events_timestamp
+    ON events (timestamp DESC);
 
   CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -119,7 +131,7 @@ function getEnvBaseThresholds(): ThresholdConfig {
   return base;
 }
 
-export function getThresholds(): ThresholdConfig {
+export function getGlobalThresholds(): ThresholdConfig {
   const envBase = getEnvBaseThresholds();
   const row = db
     .prepare("SELECT value FROM settings WHERE key = 'thresholds'")
@@ -133,8 +145,84 @@ export function getThresholds(): ThresholdConfig {
   }
 }
 
-export function updateThresholds(next: unknown): ThresholdConfig {
-  const current = getThresholds();
+export function getDeviceThresholdOverrides(): DeviceThresholdOverrides {
+  const row = db
+    .prepare("SELECT value FROM settings WHERE key = 'device_thresholds'")
+    .get() as { value: string } | undefined;
+  if (!row) return {};
+  try {
+    const parsed = JSON.parse(row.value) as Record<string, unknown>;
+    const clean: DeviceThresholdOverrides = {};
+    for (const [deviceId, rawRules] of Object.entries(parsed)) {
+      if (!deviceId.trim()) continue;
+      const normalized = normalizeThresholdRuleMap(rawRules);
+      if (Object.keys(normalized).length > 0) {
+        clean[deviceId] = normalized;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function getThresholds(deviceId?: string): ThresholdConfig {
+  const global = getGlobalThresholds();
+  if (!deviceId) return global;
+  const overrides = getDeviceThresholdOverrides();
+  const devRules = overrides[deviceId];
+  return devRules ? { ...global, ...devRules } : global;
+}
+
+function summarizeActiveRules(rules: ThresholdConfig): string {
+  return Object.entries(rules)
+    .filter(([, r]) => r.enabled)
+    .slice(0, 6)
+    .map(([key, r]) => {
+      const opSymbol = r.op === "lte" ? "≤" : r.op === "eq" ? "=" : "≥";
+      const extras: string[] = [];
+      if ((r.hysteresis ?? 0) > 0) extras.push(`hyst ${r.hysteresis}`);
+      if ((r.debounceCount ?? 1) > 1) extras.push(`${r.debounceCount}x`);
+      const suffix = extras.length > 0 ? ` [${extras.join(", ")}]` : "";
+      return `${key} ${opSymbol} ${r.value}${suffix}`;
+    })
+    .join(", ");
+}
+
+export function updateThresholds(
+  next: unknown,
+  deviceId?: string
+): ThresholdConfig {
+  if (deviceId && deviceId !== "global") {
+    const overrides = getDeviceThresholdOverrides();
+    const incoming = normalizeThresholdRuleMap(next);
+    const mergedDevice: ThresholdConfig = {
+      ...(overrides[deviceId] ?? {}),
+      ...incoming,
+    };
+    overrides[deviceId] = mergedDevice;
+
+    db.prepare(
+      `INSERT INTO settings (key, value) VALUES ('device_thresholds', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+    ).run(JSON.stringify(overrides));
+
+    const effective = getThresholds(deviceId);
+    const activeSummary = summarizeActiveRules(effective);
+    insertEvent({
+      deviceId,
+      sensorType: null,
+      eventType: "threshold_updated",
+      severity: "info",
+      message: activeSummary
+        ? `Node ${deviceId} thresholds overridden (${activeSummary})`
+        : `Node ${deviceId} thresholds overridden (all alarms disabled)`,
+    });
+
+    return effective;
+  }
+
+  const current = getGlobalThresholds();
   const incoming = normalizeThresholds(next);
   const merged: ThresholdConfig = { ...current, ...incoming };
 
@@ -143,15 +231,7 @@ export function updateThresholds(next: unknown): ThresholdConfig {
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`
   ).run(JSON.stringify(merged));
 
-  const activeSummary = Object.entries(merged)
-    .filter(([, r]) => r.enabled)
-    .slice(0, 6)
-    .map(([key, r]) => {
-      const opSymbol = r.op === "lte" ? "≤" : r.op === "eq" ? "=" : "≥";
-      return `${key} ${opSymbol} ${r.value}`;
-    })
-    .join(", ");
-
+  const activeSummary = summarizeActiveRules(merged);
   insertEvent({
     deviceId: "system",
     sensorType: null,
@@ -165,13 +245,27 @@ export function updateThresholds(next: unknown): ThresholdConfig {
   return merged;
 }
 
-export function evaluateAlarm(
-  sensorType: SensorType,
-  value: number,
-  thresholds: ThresholdConfig
-): boolean {
-  const rule = thresholds[sensorType];
-  if (!rule || !rule.enabled) return false;
+export function clearDeviceThresholds(deviceId: string): ThresholdConfig {
+  const overrides = getDeviceThresholdOverrides();
+  if (overrides[deviceId]) {
+    delete overrides[deviceId];
+    db.prepare(
+      `INSERT INTO settings (key, value) VALUES ('device_thresholds', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+    ).run(JSON.stringify(overrides));
+
+    insertEvent({
+      deviceId,
+      sensorType: null,
+      eventType: "threshold_updated",
+      severity: "info",
+      message: `Node ${deviceId} reverted to global default thresholds.`,
+    });
+  }
+  return getGlobalThresholds();
+}
+
+function isRuleBreaching(rule: SensorThresholdRule, value: number): boolean {
   switch (rule.op) {
     case "gte":
       return value >= rule.value;
@@ -180,6 +274,43 @@ export function evaluateAlarm(
     case "eq":
       return value === rule.value;
   }
+}
+
+function isRuleClearing(rule: SensorThresholdRule, value: number): boolean {
+  const hyst = Math.max(0, rule.hysteresis ?? 0);
+  switch (rule.op) {
+    case "gte":
+      return value < rule.value - hyst;
+    case "lte":
+      return value > rule.value + hyst;
+    case "eq":
+      return value !== rule.value;
+  }
+}
+
+export function evaluateAlarm(
+  sensorType: SensorType,
+  value: number,
+  thresholds: ThresholdConfig,
+  options?: { prevAlarm?: boolean; recentValues?: number[] }
+): boolean {
+  const rule = thresholds[sensorType];
+  if (!rule || !rule.enabled) return false;
+
+  if (options?.prevAlarm) {
+    return !isRuleClearing(rule, value);
+  }
+
+  if (!isRuleBreaching(rule, value)) return false;
+
+  const debounceCount = Math.max(1, Math.floor(rule.debounceCount ?? 1));
+  if (debounceCount <= 1) return true;
+
+  const prior = options?.recentValues ?? [];
+  if (prior.length < debounceCount - 1) return false;
+  return prior
+    .slice(0, debounceCount - 1)
+    .every((v) => isRuleBreaching(rule, v));
 }
 
 export interface BatchIngestItem {
@@ -215,6 +346,13 @@ const prevReadingStmt = db.prepare(`
   WHERE device_id = ? AND sensor_type = ?
   ORDER BY id DESC
   LIMIT 1
+`);
+
+const recentValuesStmt = db.prepare(`
+  SELECT value FROM readings
+  WHERE device_id = ? AND sensor_type = ?
+  ORDER BY id DESC
+  LIMIT ?
 `);
 
 const upsertDeviceStmt = db.prepare(`
@@ -302,7 +440,7 @@ export function ingestBatch(input: BatchIngestInput): {
   const startNs = process.hrtime.bigint();
   const serverNowMs = Date.now();
   const timestamp = new Date(serverNowMs).toISOString();
-  const thresholds = getThresholds();
+  const thresholds = getThresholds(input.deviceId);
 
   const runTx = db.transaction(() => {
     const existingDevice = db
@@ -349,7 +487,24 @@ export function ingestBatch(input: BatchIngestInput): {
         | undefined;
       const prevAlarm = prevRow ? Boolean(prevRow.alarm) : false;
 
-      const computedAlarm = evaluateAlarm(item.sensorType, item.value, thresholds);
+      const rule = thresholds[item.sensorType];
+      const debounceNeeded =
+        !prevAlarm && rule?.enabled ? Math.max(1, Math.floor(rule.debounceCount ?? 1)) - 1 : 0;
+      const recentValues =
+        debounceNeeded > 0
+          ? (
+              recentValuesStmt.all(
+                input.deviceId,
+                item.sensorType,
+                debounceNeeded
+              ) as Array<{ value: number }>
+            ).map((r) => r.value)
+          : undefined;
+
+      const computedAlarm = evaluateAlarm(item.sensorType, item.value, thresholds, {
+        prevAlarm,
+        recentValues,
+      });
       const finalAlarm = item.alarm === true || computedAlarm;
       const readingTs = resolveReadingTimestamp(
         item.recordedAt ?? input.recordedAt,
@@ -486,57 +641,190 @@ export function getLatestReadings(deviceId?: string): SensorReading[] {
   return rows.map(rowToReading);
 }
 
+function downsamplePerDevice(
+  rows: SensorReading[],
+  maxPointsPerDevice = 180
+): SensorReading[] {
+  const byDevice = new Map<string, SensorReading[]>();
+  for (const r of rows) {
+    const list = byDevice.get(r.deviceId) ?? [];
+    list.push(r);
+    byDevice.set(r.deviceId, list);
+  }
+
+  const kept: SensorReading[] = [];
+  for (const list of byDevice.values()) {
+    if (list.length <= maxPointsPerDevice) {
+      kept.push(...list);
+      continue;
+    }
+    const stride = (list.length - 1) / (maxPointsPerDevice - 1);
+    const pickedIndices = new Set<number>([0, list.length - 1]);
+    for (let i = 1; i < maxPointsPerDevice - 1; i++) {
+      pickedIndices.add(Math.round(i * stride));
+    }
+    // Preserve alarm spikes so long-window charts never hide threshold breaches.
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]?.alarm) pickedIndices.add(i);
+    }
+    const sortedIndices = Array.from(pickedIndices).sort((a, b) => a - b);
+    for (const idx of sortedIndices) {
+      const item = list[idx];
+      if (item) kept.push(item);
+    }
+  }
+
+  return kept.sort(
+    (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.id - b.id
+  );
+}
+
 export function getHistory(
   sensorType: SensorType,
   limit = 60,
-  deviceId?: string
+  deviceId?: string,
+  sinceIso?: string
 ): SensorReading[] {
-  const safeLimit = Math.min(Math.max(1, limit), 500);
-  const rows = deviceId
-    ? (db
-        .prepare(
-          `SELECT * FROM readings
-           WHERE sensor_type = ? AND device_id = ?
-           ORDER BY id DESC
-           LIMIT ?`
-        )
-        .all(sensorType, deviceId, safeLimit) as any[])
-    : (db
-        .prepare(
-          `SELECT * FROM readings
-           WHERE sensor_type = ?
-           ORDER BY id DESC
-           LIMIT ?`
-        )
-        .all(sensorType, safeLimit) as any[]);
+  if (sinceIso) {
+    const rows = deviceId
+      ? (db
+          .prepare(
+            `SELECT * FROM readings
+             WHERE sensor_type = ? AND device_id = ? AND timestamp >= ?
+             ORDER BY timestamp ASC, id ASC
+             LIMIT 5000`
+          )
+          .all(sensorType, deviceId, sinceIso) as any[])
+      : (db
+          .prepare(
+            `SELECT * FROM readings
+             WHERE sensor_type = ? AND timestamp >= ?
+             ORDER BY timestamp ASC, id ASC
+             LIMIT 5000`
+          )
+          .all(sensorType, sinceIso) as any[]);
+    return downsamplePerDevice(rows.map(rowToReading), 180);
+  }
 
-  return rows.map(rowToReading).reverse();
+  const safeLimit = Math.min(Math.max(1, limit), 500);
+  if (deviceId) {
+    const rows = db
+      .prepare(
+        `SELECT * FROM readings
+         WHERE sensor_type = ? AND device_id = ?
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(sensorType, deviceId, safeLimit) as any[];
+    return rows.map(rowToReading).reverse();
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT id, device_id, sensor_type, value, raw_value, unit, alarm, sample_age_ms, timestamp
+       FROM (
+         SELECT *, ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY id DESC) AS rn
+         FROM readings
+         WHERE sensor_type = ?
+       )
+       WHERE rn <= ?
+       ORDER BY id ASC`
+    )
+    .all(sensorType, safeLimit) as any[];
+
+  return rows.map(rowToReading);
 }
 
 export function getAllHistories(
   limit = 60,
-  deviceId?: string
+  deviceId?: string,
+  sinceIso?: string
 ): Record<string, SensorReading[]> {
   const sensorTypes = getSensorTypes(deviceId);
   const histories: Record<string, SensorReading[]> = {};
   for (const sensorType of sensorTypes) {
-    histories[sensorType] = getHistory(sensorType, limit, deviceId);
+    histories[sensorType] = getHistory(sensorType, limit, deviceId, sinceIso);
   }
   return histories;
 }
 
-export function getRecentReadings(limit = 50, deviceId?: string): SensorReading[] {
-  const safeLimit = Math.min(Math.max(1, limit), 500);
+export function getRecentReadings(
+  limit = 50,
+  deviceId?: string,
+  sinceIso?: string
+): SensorReading[] {
+  const safeLimit = Math.min(Math.max(1, limit), 5000);
+  if (sinceIso) {
+    const rows = deviceId
+      ? (db
+          .prepare(
+            `SELECT * FROM readings
+             WHERE device_id = ? AND timestamp >= ?
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?`
+          )
+          .all(deviceId, sinceIso, safeLimit) as any[])
+      : (db
+          .prepare(
+            `SELECT * FROM readings
+             WHERE timestamp >= ?
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?`
+          )
+          .all(sinceIso, safeLimit) as any[]);
+    return rows.map(rowToReading);
+  }
+
+  const bounded = Math.min(safeLimit, 500);
   const rows = deviceId
     ? (db
         .prepare(
           `SELECT * FROM readings WHERE device_id = ? ORDER BY id DESC LIMIT ?`
         )
-        .all(deviceId, safeLimit) as any[])
+        .all(deviceId, bounded) as any[])
     : (db
         .prepare(`SELECT * FROM readings ORDER BY id DESC LIMIT ?`)
-        .all(safeLimit) as any[]);
+        .all(bounded) as any[]);
   return rows.map(rowToReading);
+}
+
+export function pruneOldTelemetry(
+  readingRetentionDays = Number(process.env.RETENTION_DAYS ?? 30),
+  eventRetentionDays = Number(process.env.EVENT_RETENTION_DAYS ?? 90),
+  nowMs = Date.now()
+): { deletedReadings: number; deletedEvents: number } {
+  let deletedReadings = 0;
+  let deletedEvents = 0;
+
+  const tx = db.transaction(() => {
+    if (Number.isFinite(readingRetentionDays) && readingRetentionDays > 0) {
+      const cutoffIso = new Date(
+        nowMs - readingRetentionDays * 24 * 60 * 60 * 1000
+      ).toISOString();
+      const res = db
+        .prepare("DELETE FROM readings WHERE timestamp < ?")
+        .run(cutoffIso);
+      deletedReadings = res.changes;
+    }
+
+    if (Number.isFinite(eventRetentionDays) && eventRetentionDays > 0) {
+      const evCutoffIso = new Date(
+        nowMs - eventRetentionDays * 24 * 60 * 60 * 1000
+      ).toISOString();
+      const res = db
+        .prepare("DELETE FROM events WHERE timestamp < ?")
+        .run(evCutoffIso);
+      deletedEvents = res.changes;
+    }
+  });
+
+  tx();
+  db.pragma("optimize");
+  if (deletedReadings > 0 || deletedEvents > 0) {
+    db.pragma("wal_checkpoint(TRUNCATE)");
+  }
+
+  return { deletedReadings, deletedEvents };
 }
 
 export function getDevices(): DeviceTelemetry[] {
@@ -544,6 +832,87 @@ export function getDevices(): DeviceTelemetry[] {
     .prepare("SELECT * FROM devices ORDER BY last_seen DESC")
     .all() as any[];
   return rows.map(rowToDevice);
+}
+
+export function getAlarmAcks(): AlarmAckMap {
+  const row = db
+    .prepare("SELECT value FROM settings WHERE key = 'alarm_acks'")
+    .get() as { value: string } | undefined;
+  if (!row) return {};
+  try {
+    const parsed = JSON.parse(row.value) as Record<string, unknown>;
+    const clean: AlarmAckMap = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string") clean[k] = v;
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function acknowledgeAlarms(deviceId = "all"): {
+  event: AuditEvent;
+  acks: AlarmAckMap;
+} {
+  const nowIso = new Date().toISOString();
+  const current = getAlarmAcks();
+  const next: AlarmAckMap = { ...current, [deviceId]: nowIso };
+
+  db.prepare(
+    `INSERT INTO settings (key, value) VALUES ('alarm_acks', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+  ).run(JSON.stringify(next));
+
+  const event = insertEvent({
+    deviceId,
+    sensorType: null,
+    eventType: "alarm_acknowledged",
+    severity: "info",
+    message:
+      deviceId === "all"
+        ? "Operator acknowledged active site alarms."
+        : `Operator acknowledged alarms for ${deviceId}.`,
+    timestamp: nowIso,
+  });
+
+  return { event, acks: next };
+}
+
+export function getLatestAlarmTriggerTimes(
+  deviceId?: string
+): Record<string, string> {
+  const rows = deviceId
+    ? (db
+        .prepare(
+          `SELECT device_id, sensor_type, MAX(timestamp) AS triggered_at
+           FROM events
+           WHERE event_type = 'alarm_triggered' AND device_id = ? AND sensor_type IS NOT NULL
+           GROUP BY device_id, sensor_type`
+        )
+        .all(deviceId) as Array<{
+          device_id: string;
+          sensor_type: string;
+          triggered_at: string;
+        }>)
+    : (db
+        .prepare(
+          `SELECT device_id, sensor_type, MAX(timestamp) AS triggered_at
+           FROM events
+           WHERE event_type = 'alarm_triggered' AND sensor_type IS NOT NULL
+           GROUP BY device_id, sensor_type`
+        )
+        .all() as Array<{
+          device_id: string;
+          sensor_type: string;
+          triggered_at: string;
+        }>);
+
+  const map: Record<string, string> = {};
+  for (const row of rows) {
+    map[`${row.device_id}:${row.sensor_type}`] = row.triggered_at;
+  }
+  return map;
 }
 
 export function getEvents(limit = 50, deviceId?: string): AuditEvent[] {
@@ -612,6 +981,39 @@ export function markDeviceLinkState(
     .prepare("SELECT * FROM devices WHERE device_id = ?")
     .get(deviceId);
   return { device: updated ? rowToDevice(updated) : null, event };
+}
+
+export function sweepOfflineDevices(
+  nowMs = Date.now()
+): Array<{ device: DeviceTelemetry; event: AuditEvent }> {
+  const candidates = db
+    .prepare(
+      "SELECT device_id, last_seen, power_mode FROM devices WHERE link_state IS NULL OR link_state != 'offline'"
+    )
+    .all() as Array<{ device_id: string; last_seen: string; power_mode: PowerMode }>;
+
+  const transitions: Array<{ device: DeviceTelemetry; event: AuditEvent }> = [];
+  const runSweep = db.transaction(() => {
+    for (const row of candidates) {
+      const lastSeenMs = Date.parse(row.last_seen);
+      if (!Number.isFinite(lastSeenMs)) continue;
+      const ageMs = nowMs - lastSeenMs;
+      const cutoffMs = row.power_mode === "deep_sleep" ? 300_000 : 60_000;
+      if (ageMs <= cutoffMs) continue;
+
+      const { device, event } = markDeviceLinkState(
+        row.device_id,
+        "offline",
+        `no telemetry for ${Math.round(ageMs / 1000)}s`
+      );
+      if (device && event) {
+        transitions.push({ device, event });
+      }
+    }
+  });
+
+  runSweep();
+  return transitions;
 }
 
 function computeStatus(

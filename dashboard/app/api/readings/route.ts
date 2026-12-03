@@ -9,6 +9,28 @@ import {
 } from "@/lib/db";
 import { isValidSensorType } from "@/types/sensor";
 
+const WINDOW_MS: Record<string, number> = {
+  "15m": 15 * 60 * 1000,
+  "1h": 60 * 60 * 1000,
+  "6h": 6 * 60 * 60 * 1000,
+  "24h": 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+};
+
+function resolveSinceIso(
+  windowParam: string | null,
+  sinceParam: string | null
+): string | undefined {
+  if (sinceParam) {
+    const ms = Date.parse(sinceParam);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  if (windowParam && WINDOW_MS[windowParam]) {
+    return new Date(Date.now() - WINDOW_MS[windowParam]).toISOString();
+  }
+  return undefined;
+}
+
 export async function GET(req: NextRequest) {
   if (!isDashboardRequestAuthenticated(req)) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
@@ -21,9 +43,13 @@ export async function GET(req: NextRequest) {
   const format = req.nextUrl.searchParams.get("format");
   const recentParam = req.nextUrl.searchParams.get("recent");
   const allHistoryParam = req.nextUrl.searchParams.get("allHistory");
+  const sinceIso = resolveSinceIso(
+    req.nextUrl.searchParams.get("window"),
+    req.nextUrl.searchParams.get("since")
+  );
 
   if (format === "csv") {
-    const rows = getRecentReadings(limit, deviceId);
+    const rows = getRecentReadings(sinceIso ? 5000 : limit, deviceId, sinceIso);
     const header = "id,timestamp,device_id,sensor_type,value,raw_value,unit,alarm,sample_age_ms";
     const lines = rows.map((r) =>
       [
@@ -48,12 +74,12 @@ export async function GET(req: NextRequest) {
   }
 
   if (recentParam !== null) {
-    const recent = getRecentReadings(limit, deviceId);
+    const recent = getRecentReadings(limit, deviceId, sinceIso);
     return NextResponse.json({ recent });
   }
 
   if (allHistoryParam !== null) {
-    const histories = getAllHistories(limit, deviceId);
+    const histories = getAllHistories(limit, deviceId, sinceIso);
     const sensorTypes = getSensorTypes(deviceId);
     return NextResponse.json({ histories, sensorTypes });
   }
@@ -62,7 +88,7 @@ export async function GET(req: NextRequest) {
     if (!isValidSensorType(sensorParam)) {
       return NextResponse.json({ error: "invalid sensor type" }, { status: 400 });
     }
-    const history = getHistory(sensorParam, limit, deviceId);
+    const history = getHistory(sensorParam, limit, deviceId, sinceIso);
     return NextResponse.json({ history });
   }
 

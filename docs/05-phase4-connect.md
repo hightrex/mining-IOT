@@ -4,7 +4,7 @@ Goal: Stream live sensor readings from your ESP32 into the Next.js dashboard in 
 
 There are two ways to connect:
 - **Option A (Fastest — USB Serial Bridge):** Keep your existing Phase 1 bench sketch running over USB and run `npm run bridge` on your laptop.
-- **Option B (Wireless — Wi-Fi HTTP):** Flash `firmware/mine_sensor.ino` so the ESP32 POSTs directly to `/api/ingest` over Wi-Fi.
+- **Option B (Wireless — Wi-Fi HTTP):** Flash `firmware/mine_sensor/mine_sensor.ino` so the ESP32 POSTs directly to `/api/ingest` over Wi-Fi.
 
 ---
 
@@ -27,7 +27,7 @@ If your ESP32 is already plugged into USB and printing `T:... H:... | VIB:... | 
 
 ---
 
-## Option B — Wireless over Wi-Fi (`firmware/mine_sensor.ino`)
+## Option B — Wireless over Wi-Fi (`firmware/mine_sensor/mine_sensor.ino`)
 
 ### Before you start
 
@@ -56,19 +56,24 @@ In Arduino IDE, install:
 - **ArduinoJson** (by Benoit Blanchon)
 - **DHT sensor library** (already installed from Phase 1)
 
-Open `firmware/mine_sensor.ino`, upload it to the ESP32, and open Serial Monitor at `115200`.
+Open `firmware/mine_sensor/mine_sensor.ino` (or run `./firmware/flash.sh upload http`), upload it to the ESP32, and open Serial Monitor at `115200`.
 
 ### Step 3 — Verify live ingestion
 
-Each cycle sends four `POST /api/ingest` requests (`temperature`, `humidity`, `vibration`, `water_level`) with header `X-API-Key: <INGEST_API_KEY>` and body:
+Each cycle sends a single batched `POST /api/ingest` request containing all active sensor readings (`temperature`, `humidity`, `vibration`, `water_level`) with header `X-API-Key: <INGEST_API_KEY>` and body:
 
 ```json
 {
   "device_id": "esp32-mine-01",
-  "sensor_type": "temperature",
-  "value": 34.2,
-  "unit": "C",
-  "alarm": false
+  "rssi_dbm": -58,
+  "power_mode": "mains",
+  "uptime_s": 42,
+  "readings": [
+    { "sensor_type": "temperature", "value": 34.2, "unit": "C" },
+    { "sensor_type": "humidity", "value": 52.0, "unit": "%" },
+    { "sensor_type": "vibration", "value": 0, "unit": "bool" },
+    { "sensor_type": "water_level", "value": 12.5, "raw_value": 350, "unit": "%" }
+  ]
 }
 ```
 

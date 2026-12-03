@@ -8,6 +8,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
     "seed": "tsx scripts/seed.ts",
     "bridge": "tsx scripts/serial-bridge.ts",
     "mqtt-bridge": "tsx scripts/mqtt-bridge.ts",

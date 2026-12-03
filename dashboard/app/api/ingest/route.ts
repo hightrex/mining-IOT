@@ -4,6 +4,7 @@ import { isValidApiKey } from "@/lib/auth";
 import { dispatchExternalAlerts } from "@/lib/alerts";
 import { ingestBatch } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
+import { ensureOfflineMonitorStarted } from "@/lib/offlineMonitor";
 import { SENSOR_TYPE_REGEX } from "@/types/sensor";
 
 const sensorTypeSchema = z
@@ -55,6 +56,7 @@ const ingestSchema = z.union([
 ]);
 
 export async function POST(req: NextRequest) {
+  ensureOfflineMonitorStarted();
   const apiKey = req.headers.get("x-api-key");
   if (!isValidApiKey(apiKey)) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });

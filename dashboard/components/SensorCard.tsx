@@ -1,5 +1,7 @@
 import {
   getSensorMeta,
+  getWarningThreshold,
+  isPreAlarmWarning,
   type SensorReading,
   type SensorThresholdRule,
   type SensorType,
@@ -10,6 +12,7 @@ interface SensorCardProps {
   sensorType: SensorType;
   reading: SensorReading | undefined;
   thresholdRule?: SensorThresholdRule;
+  isDeviceOverride?: boolean;
   nowMs: number;
 }
 
@@ -17,6 +20,7 @@ export function SensorCard({
   sensorType,
   reading,
   thresholdRule,
+  isDeviceOverride = false,
   nowMs,
 }: SensorCardProps) {
   const meta = getSensorMeta(sensorType, reading?.unit);
@@ -47,12 +51,19 @@ export function SensorCard({
   const ageSec = Math.max(0, Math.floor((nowMs - Date.parse(reading.timestamp)) / 1000));
   const opSymbol =
     thresholdRule?.op === "lte" ? "≤" : thresholdRule?.op === "eq" ? "=" : "≥";
+  const warnActive =
+    meta.kind === "numeric" &&
+    isPreAlarmWarning(reading.value, thresholdRule, reading.alarm);
+  const warnThreshold =
+    meta.kind === "numeric" ? getWarningThreshold(thresholdRule) : null;
 
   return (
     <div
       className={`rounded-lg border p-5 transition ${
         reading.alarm
           ? "border-status-alarm/50 bg-status-alarm/5"
+          : warnActive
+          ? "border-status-warn/50 bg-status-warn/5"
           : "border-panel-border bg-panel-surface"
       }`}
     >
@@ -61,7 +72,7 @@ export function SensorCard({
           <h3 className="text-sm font-medium text-slate-300">{meta.label}</h3>
           <p className="mt-0.5 font-mono text-xs text-slate-500">{reading.deviceId}</p>
         </div>
-        <AlarmBadge alarm={reading.alarm} />
+        <AlarmBadge alarm={reading.alarm} warn={warnActive} />
       </div>
 
       <p className="font-mono text-3xl font-semibold text-slate-100">{displayValue}</p>
@@ -70,10 +81,21 @@ export function SensorCard({
         {reading.rawValue !== null && reading.rawValue !== undefined && (
           <span>Raw: {reading.rawValue}</span>
         )}
+        {warnThreshold !== null && (
+          <span className="text-status-warn/90">
+            Warn: {opSymbol} {warnThreshold} {reading.unit}
+          </span>
+        )}
         {thresholdRule?.enabled && meta.kind === "numeric" && (
           <span>
             Limit: {opSymbol} {thresholdRule.value} {reading.unit}
+            {(thresholdRule.hysteresis ?? 0) > 0 && ` (±${thresholdRule.hysteresis})`}
+            {(thresholdRule.debounceCount ?? 1) > 1 && ` · ${thresholdRule.debounceCount}x`}
+            {isDeviceOverride && " · Node"}
           </span>
+        )}
+        {thresholdRule?.enabled && meta.kind === "boolean" && (thresholdRule.debounceCount ?? 1) > 1 && (
+          <span>Debounce: {thresholdRule.debounceCount}x{isDeviceOverride ? " · Node" : ""}</span>
         )}
       </div>
 

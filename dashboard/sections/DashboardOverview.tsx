@@ -4,8 +4,11 @@ import { useEffect, useState, useCallback, useMemo } from "react";
 import {
   CORE_SENSOR_TYPES,
   getDefaultThresholds,
+  type AlarmAckMap,
   type AuditEvent,
   type DeviceTelemetry,
+  type DeviceThresholdOverrides,
+  type HistoryWindow,
   type SensorReading,
   type SensorType,
   type StreamPacket,
@@ -20,11 +23,24 @@ import { OperationsPanel } from "@/components/OperationsPanel";
 
 const DEFAULT_THRESHOLDS = getDefaultThresholds();
 
+const HISTORY_WINDOWS: Array<{ key: HistoryWindow; label: string; ms?: number }> = [
+  { key: "live", label: "Live (60 pts)" },
+  { key: "15m", label: "15m", ms: 15 * 60 * 1000 },
+  { key: "1h", label: "1h", ms: 60 * 60 * 1000 },
+  { key: "6h", label: "6h", ms: 6 * 60 * 60 * 1000 },
+  { key: "24h", label: "24h", ms: 24 * 60 * 60 * 1000 },
+  { key: "7d", label: "7d", ms: 7 * 24 * 60 * 60 * 1000 },
+];
+
 export function DashboardOverview() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [historyWindow, setHistoryWindow] = useState<HistoryWindow>("live");
   const [devices, setDevices] = useState<DeviceTelemetry[]>([]);
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [thresholds, setThresholds] = useState<ThresholdConfig>(DEFAULT_THRESHOLDS);
+  const [deviceOverrides, setDeviceOverrides] = useState<DeviceThresholdOverrides>({});
+  const [acks, setAcks] = useState<AlarmAckMap>({});
+  const [alarmStarts, setAlarmStarts] = useState<Record<string, string>>({});
   const [latest, setLatest] = useState<Partial<Record<SensorType, SensorReading>>>({});
   const [history, setHistory] = useState<Record<SensorType, SensorReading[]>>({});
   const [recentReadings, setRecentReadings] = useState<SensorReading[]>([]);
@@ -32,45 +48,52 @@ export function DashboardOverview() {
   const [acknowledging, setAcknowledging] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const loadData = useCallback(async (deviceFilter: string | null) => {
-    const query = deviceFilter ? `?deviceId=${encodeURIComponent(deviceFilter)}` : "";
-    const ampFilter = deviceFilter ? `&deviceId=${encodeURIComponent(deviceFilter)}` : "";
+  const loadData = useCallback(
+    async (deviceFilter: string | null, win: HistoryWindow) => {
+      const query = deviceFilter ? `?deviceId=${encodeURIComponent(deviceFilter)}` : "";
+      const ampFilter = deviceFilter ? `&deviceId=${encodeURIComponent(deviceFilter)}` : "";
+      const winParam = win !== "live" ? `&window=${win}` : "";
 
-    const [latestRes, fleetRes, recentRes, histRes] = await Promise.all([
-      fetch(`/api/readings${query}`),
-      fetch(`/api/devices${query}`),
-      fetch(`/api/readings?recent=50&limit=50${ampFilter}`),
-      fetch(`/api/readings?allHistory=1&limit=60${ampFilter}`),
-    ]);
+      const [latestRes, fleetRes, recentRes, histRes] = await Promise.all([
+        fetch(`/api/readings${query}`),
+        fetch(`/api/devices${query}`),
+        fetch(`/api/readings?recent=50&limit=50${ampFilter}`),
+        fetch(`/api/readings?allHistory=1&limit=60${ampFilter}${winParam}`),
+      ]);
 
-    if (latestRes.ok) {
-      const { latest: latestList } = await latestRes.json();
-      const byType: Partial<Record<SensorType, SensorReading>> = {};
-      for (const r of latestList as SensorReading[]) byType[r.sensorType] = r;
-      setLatest(byType);
-    }
+      if (latestRes.ok) {
+        const { latest: latestList } = await latestRes.json();
+        const byType: Partial<Record<SensorType, SensorReading>> = {};
+        for (const r of latestList as SensorReading[]) byType[r.sensorType] = r;
+        setLatest(byType);
+      }
 
-    if (fleetRes.ok) {
-      const data = await fleetRes.json();
-      setDevices(data.devices ?? []);
-      setEvents(data.events ?? []);
-      if (data.thresholds) setThresholds(data.thresholds);
-    }
+      if (fleetRes.ok) {
+        const data = await fleetRes.json();
+        setDevices(data.devices ?? []);
+        setEvents(data.events ?? []);
+        if (data.thresholds) setThresholds(data.thresholds);
+        if (data.deviceOverrides) setDeviceOverrides(data.deviceOverrides);
+        if (data.acks) setAcks(data.acks);
+        if (data.alarmStarts) setAlarmStarts(data.alarmStarts);
+      }
 
-    if (recentRes.ok) {
-      const { recent } = await recentRes.json();
-      setRecentReadings(recent ?? []);
-    }
+      if (recentRes.ok) {
+        const { recent } = await recentRes.json();
+        setRecentReadings(recent ?? []);
+      }
 
-    if (histRes.ok) {
-      const { histories } = await histRes.json();
-      setHistory(histories ?? {});
-    }
-  }, []);
+      if (histRes.ok) {
+        const { histories } = await histRes.json();
+        setHistory(histories ?? {});
+      }
+    },
+    []
+  );
 
   useEffect(() => {
-    void loadData(selectedDeviceId);
-  }, [selectedDeviceId, loadData]);
+    void loadData(selectedDeviceId, historyWindow);
+  }, [selectedDeviceId, historyWindow, loadData]);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
@@ -90,6 +113,14 @@ export function DashboardOverview() {
 
         if (packet.type === "thresholds") {
           setThresholds(packet.thresholds);
+          if (packet.deviceOverrides) {
+            setDeviceOverrides(packet.deviceOverrides);
+          }
+          return;
+        }
+
+        if (packet.type === "ack") {
+          setAcks(packet.acks);
           return;
         }
 
@@ -109,6 +140,18 @@ export function DashboardOverview() {
 
           if (packet.events.length > 0) {
             setEvents((prev) => [...packet.events.reverse(), ...prev].slice(0, 50));
+            const triggered = packet.events.filter(
+              (ev) => ev.eventType === "alarm_triggered" && ev.sensorType
+            );
+            if (triggered.length > 0) {
+              setAlarmStarts((prev) => {
+                const copy = { ...prev };
+                for (const ev of triggered) {
+                  copy[`${ev.deviceId}:${ev.sensorType}`] = ev.timestamp;
+                }
+                return copy;
+              });
+            }
           }
 
           if (selectedDeviceId && packet.device.deviceId !== selectedDeviceId) {
@@ -123,10 +166,23 @@ export function DashboardOverview() {
 
           setHistory((prev) => {
             const copy = { ...prev };
+            const winMs = HISTORY_WINDOWS.find((w) => w.key === historyWindow)?.ms;
+            const cutoffMs = winMs ? Date.now() - winMs : null;
+
             for (const r of packet.readings) {
               const existing = copy[r.sensorType] ?? [];
               if (!existing.some((item) => item.id === r.id)) {
-                copy[r.sensorType] = [...existing, r].slice(-60);
+                const sameDevice = existing.filter((item) => item.deviceId === r.deviceId);
+                const otherDevices = existing.filter((item) => item.deviceId !== r.deviceId);
+                let nextSame = [...sameDevice, r];
+                if (cutoffMs !== null) {
+                  nextSame = nextSame
+                    .filter((item) => Date.parse(item.timestamp) >= cutoffMs)
+                    .slice(-240);
+                } else {
+                  nextSame = nextSame.slice(-60);
+                }
+                copy[r.sensorType] = [...otherDevices, ...nextSame].sort((a, b) => a.id - b.id);
               }
             }
             return copy;
@@ -146,31 +202,46 @@ export function DashboardOverview() {
     };
 
     return () => source.close();
-  }, [selectedDeviceId]);
+  }, [selectedDeviceId, historyWindow]);
 
   async function handleAcknowledge() {
     setAcknowledging(true);
     try {
-      await fetch("/api/events/ack", {
+      const res = await fetch("/api/events/ack", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ deviceId: selectedDeviceId ?? "all" }),
       });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.acks) setAcks(data.acks);
+      }
     } finally {
       setAcknowledging(false);
     }
   }
 
-  async function handleSaveThresholds(next: ThresholdConfig) {
+  async function handleSaveThresholds(
+    scope: string,
+    next: ThresholdConfig,
+    clearOverride = false
+  ): Promise<{ mqttPublished?: boolean }> {
     const res = await fetch("/api/settings/thresholds", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(next),
+      body: JSON.stringify({
+        scope,
+        clearOverride,
+        thresholds: clearOverride ? undefined : next,
+      }),
     });
     if (res.ok) {
       const data = await res.json();
-      setThresholds(data.thresholds);
+      if (data.globalThresholds) setThresholds(data.globalThresholds);
+      if (data.deviceOverrides) setDeviceOverrides(data.deviceOverrides);
+      return { mqttPublished: Boolean(data.mqttPublished) };
     }
+    return {};
   }
 
   const visibleSensorTypes = useMemo(() => {
@@ -197,6 +268,23 @@ export function DashboardOverview() {
     (r): r is SensorReading => Boolean(r)
   );
   const activeAlarms = latestValues.filter((r) => r.alarm);
+  const { unacknowledgedAlarms, acknowledgedAlarms } = useMemo(() => {
+    const unacked: SensorReading[] = [];
+    const acked: SensorReading[] = [];
+    for (const r of activeAlarms) {
+      const triggeredIso = alarmStarts[`${r.deviceId}:${r.sensorType}`] ?? r.timestamp;
+      const devAckMs = acks[r.deviceId] ? Date.parse(acks[r.deviceId]!) : 0;
+      const allAckMs = acks.all ? Date.parse(acks.all) : 0;
+      const ackMs = Math.max(devAckMs, allAckMs);
+      if (ackMs > 0 && ackMs >= Date.parse(triggeredIso)) {
+        acked.push(r);
+      } else {
+        unacked.push(r);
+      }
+    }
+    return { unacknowledgedAlarms: unacked, acknowledgedAlarms: acked };
+  }, [activeAlarms, acks, alarmStarts]);
+
   const offlineDevices = devices.filter((d) => {
     if (d.linkState === "offline") return true;
     const ageMs = Math.max(0, nowMs - Date.parse(d.lastSeen));
@@ -206,6 +294,13 @@ export function DashboardOverview() {
   const lowBatteryDevices = devices.filter(
     (d) => d.batteryPct !== null && d.batteryPct < 20
   );
+  const effectiveThresholds = useMemo(() => {
+    if (selectedDeviceId && deviceOverrides[selectedDeviceId]) {
+      return { ...thresholds, ...deviceOverrides[selectedDeviceId] };
+    }
+    return thresholds;
+  }, [thresholds, deviceOverrides, selectedDeviceId]);
+
   const activeDevices = Array.from(new Set(latestValues.map((r) => r.deviceId)));
   const lastUpdated = latestValues
     .map((r) => r.timestamp)
@@ -222,10 +317,13 @@ export function DashboardOverview() {
       />
 
       <AlertBanner
-        activeAlarms={activeAlarms}
+        unacknowledgedAlarms={unacknowledgedAlarms}
+        acknowledgedAlarms={acknowledgedAlarms}
         offlineDevices={offlineDevices}
         lowBatteryDevices={lowBatteryDevices}
         thresholds={thresholds}
+        deviceOverrides={deviceOverrides}
+        nowMs={nowMs}
         onAcknowledge={handleAcknowledge}
         acknowledging={acknowledging}
       />
@@ -238,16 +336,44 @@ export function DashboardOverview() {
       />
 
       <section className="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {visibleSensorTypes.map((type) => (
-          <SensorCard
-            key={type}
-            sensorType={type}
-            reading={latest[type]}
-            thresholdRule={thresholds[type]}
-            nowMs={nowMs}
-          />
-        ))}
+        {visibleSensorTypes.map((type) => {
+          const reading = latest[type];
+          const devRule = reading ? deviceOverrides[reading.deviceId]?.[type] : undefined;
+          const thresholdRule = devRule ?? effectiveThresholds[type];
+          return (
+            <SensorCard
+              key={type}
+              sensorType={type}
+              reading={reading}
+              thresholdRule={thresholdRule}
+              isDeviceOverride={Boolean(devRule)}
+              nowMs={nowMs}
+            />
+          );
+        })}
       </section>
+
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          Historical Telemetry Trends
+        </h2>
+        <div className="flex flex-wrap items-center gap-1">
+          {HISTORY_WINDOWS.map((w) => (
+            <button
+              key={w.key}
+              type="button"
+              onClick={() => setHistoryWindow(w.key)}
+              className={`rounded border px-2.5 py-1 text-[11px] font-medium transition ${
+                historyWindow === w.key
+                  ? "border-status-ok/50 bg-status-ok/15 text-status-ok"
+                  : "border-panel-border text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              {w.label}
+            </button>
+          ))}
+        </div>
+      </div>
 
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         {visibleSensorTypes.map((type) => (
@@ -255,7 +381,7 @@ export function DashboardOverview() {
             key={type}
             sensorType={type}
             history={history[type] ?? []}
-            thresholds={thresholds}
+            thresholds={effectiveThresholds}
           />
         ))}
       </section>
@@ -265,8 +391,11 @@ export function DashboardOverview() {
         recentReadings={recentReadings}
         sensorTypes={visibleSensorTypes}
         latestBySensor={latest}
+        devices={devices}
         thresholds={thresholds}
+        deviceOverrides={deviceOverrides}
         selectedDeviceId={selectedDeviceId}
+        historyWindow={historyWindow}
         onSaveThresholds={handleSaveThresholds}
       />
     </main>

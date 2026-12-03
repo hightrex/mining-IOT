@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isDashboardRequestAuthenticated } from "@/lib/auth";
-import { insertEvent } from "@/lib/db";
+import { acknowledgeAlarms } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
 
 export async function POST(req: NextRequest) {
@@ -14,18 +14,10 @@ export async function POST(req: NextRequest) {
       ? body.deviceId.trim()
       : "all";
 
-  const event = insertEvent({
-    deviceId,
-    sensorType: null,
-    eventType: "alarm_acknowledged",
-    severity: "info",
-    message:
-      deviceId === "all"
-        ? "Operator acknowledged active site alarms."
-        : `Operator acknowledged alarms for ${deviceId}.`,
-  });
+  const { event, acks } = acknowledgeAlarms(deviceId);
 
   readingBus.publish({ type: "event", event });
+  readingBus.publish({ type: "ack", acks });
 
-  return NextResponse.json({ ok: true, event });
+  return NextResponse.json({ ok: true, event, acks });
 }

@@ -4,6 +4,9 @@ import { useState, useEffect } from "react";
 import {
   getSensorMeta,
   type AuditEvent,
+  type DeviceTelemetry,
+  type DeviceThresholdOverrides,
+  type HistoryWindow,
   type SensorReading,
   type SensorThresholdRule,
   type SensorType,
@@ -16,9 +19,16 @@ interface OperationsPanelProps {
   recentReadings: SensorReading[];
   sensorTypes: SensorType[];
   latestBySensor: Partial<Record<SensorType, SensorReading>>;
+  devices: DeviceTelemetry[];
   thresholds: ThresholdConfig;
+  deviceOverrides: DeviceThresholdOverrides;
   selectedDeviceId: string | null;
-  onSaveThresholds: (next: ThresholdConfig) => Promise<void>;
+  historyWindow?: HistoryWindow;
+  onSaveThresholds: (
+    scope: string,
+    next: ThresholdConfig,
+    clearOverride?: boolean
+  ) => Promise<{ mqttPublished?: boolean }>;
 }
 
 type TabKey = "events" | "telemetry" | "settings";
@@ -31,10 +41,16 @@ const SEVERITY_CLASS: Record<AuditEvent["severity"], string> = {
 
 function buildDraft(
   thresholds: ThresholdConfig,
+  deviceOverrides: DeviceThresholdOverrides,
+  scope: string,
   sensorTypes: SensorType[],
   latestBySensor: Partial<Record<SensorType, SensorReading>>
 ): ThresholdConfig {
-  const next: ThresholdConfig = { ...thresholds };
+  const base =
+    scope !== "global" && deviceOverrides[scope]
+      ? { ...thresholds, ...deviceOverrides[scope] }
+      : thresholds;
+  const next: ThresholdConfig = { ...base };
   for (const type of sensorTypes) {
     if (!next[type]) {
       const meta = getSensorMeta(type, latestBySensor[type]?.unit);
@@ -42,6 +58,8 @@ function buildDraft(
         enabled: false,
         op: meta.kind === "boolean" ? "eq" : "gte",
         value: meta.kind === "boolean" ? 1 : 0,
+        hysteresis: 0,
+        debounceCount: 1,
       };
     }
   }
@@ -53,20 +71,30 @@ export function OperationsPanel({
   recentReadings,
   sensorTypes,
   latestBySensor,
+  devices,
   thresholds,
+  deviceOverrides,
   selectedDeviceId,
+  historyWindow = "live",
   onSaveThresholds,
 }: OperationsPanelProps) {
   const [tab, setTab] = useState<TabKey>("events");
+  const [editScope, setEditScope] = useState<string>(selectedDeviceId ?? "global");
   const [draft, setDraft] = useState<ThresholdConfig>(() =>
-    buildDraft(thresholds, sensorTypes, latestBySensor)
+    buildDraft(thresholds, deviceOverrides, selectedDeviceId ?? "global", sensorTypes, latestBySensor)
   );
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    setDraft(buildDraft(thresholds, sensorTypes, latestBySensor));
-  }, [thresholds, sensorTypes, latestBySensor]);
+    setEditScope(selectedDeviceId ?? "global");
+  }, [selectedDeviceId]);
+
+  useEffect(() => {
+    setDraft(
+      buildDraft(thresholds, deviceOverrides, editScope, sensorTypes, latestBySensor)
+    );
+  }, [thresholds, deviceOverrides, editScope, sensorTypes, latestBySensor]);
 
   function updateRule(type: SensorType, patch: Partial<SensorThresholdRule>) {
     setDraft((prev) => {
@@ -75,6 +103,8 @@ export function OperationsPanel({
         enabled: false,
         op: meta.kind === "boolean" ? "eq" : "gte",
         value: meta.kind === "boolean" ? 1 : 0,
+        hysteresis: 0,
+        debounceCount: 1,
       };
       return {
         ...prev,
@@ -87,14 +117,37 @@ export function OperationsPanel({
     e.preventDefault();
     setSaving(true);
     setSavedMsg(null);
-    await onSaveThresholds(draft);
+    const res = await onSaveThresholds(editScope, draft, false);
     setSaving(false);
-    setSavedMsg("Thresholds saved and applied to incoming readings.");
+    setSavedMsg(
+      res.mqttPublished
+        ? "Thresholds saved & published to MQTT retained config."
+        : "Thresholds saved to server DB (MQTT broker not connected)."
+    );
   }
 
-  const csvHref = selectedDeviceId
-    ? `/api/readings?format=csv&limit=500&deviceId=${encodeURIComponent(selectedDeviceId)}`
-    : `/api/readings?format=csv&limit=500`;
+  async function handleClearOverride() {
+    if (editScope === "global") return;
+    setSaving(true);
+    setSavedMsg(null);
+    const res = await onSaveThresholds(editScope, draft, true);
+    setSaving(false);
+    setSavedMsg(
+      res.mqttPublished
+        ? `Cleared override for ${editScope} & synced MQTT retained config.`
+        : `Cleared override for ${editScope}; reverted to global defaults.`
+    );
+  }
+
+  const hasNodeOverride = editScope !== "global" && Boolean(deviceOverrides[editScope]);
+
+  const csvParams = new URLSearchParams({
+    format: "csv",
+    limit: "500",
+  });
+  if (selectedDeviceId) csvParams.set("deviceId", selectedDeviceId);
+  if (historyWindow !== "live") csvParams.set("window", historyWindow);
+  const csvHref = `/api/readings?${csvParams.toString()}`;
 
   return (
     <section className="mt-8 rounded-lg border border-panel-border bg-panel-surface">
@@ -231,9 +284,62 @@ export function OperationsPanel({
         {tab === "settings" && (
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             <form onSubmit={handleSubmit} className="space-y-3 text-xs">
-              <h3 className="font-semibold text-slate-200">
-                Server-Side Alarm Thresholds
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-semibold text-slate-200">
+                  Alarm Thresholds, Hysteresis & Debounce
+                </h3>
+
+                <div className="flex items-center gap-2">
+                  <label htmlFor="threshold-scope" className="text-[11px] text-slate-400">
+                    Scope:
+                  </label>
+                  <select
+                    id="threshold-scope"
+                    value={editScope}
+                    onChange={(e) => {
+                      setEditScope(e.target.value);
+                      setSavedMsg(null);
+                    }}
+                    className="rounded border border-panel-border bg-panel-bg px-2 py-1 font-mono text-[11px] text-slate-200"
+                  >
+                    <option value="global">Global Defaults</option>
+                    {devices.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.deviceId}
+                        {deviceOverrides[d.deviceId] ? " (override)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {editScope !== "global" && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-panel-border/70 bg-panel-bg/40 px-3 py-1.5 text-[11px]">
+                  <span className="text-slate-400">
+                    {hasNodeOverride ? (
+                      <>
+                        Editing <span className="font-mono text-status-warn">custom override</span>{" "}
+                        for <span className="font-mono text-slate-200">{editScope}</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-mono text-slate-200">{editScope}</span> currently
+                        inherits Global Defaults — saving creates a node override.
+                      </>
+                    )}
+                  </span>
+                  {hasNodeOverride && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={handleClearOverride}
+                      className="rounded border border-panel-border px-2 py-0.5 text-[11px] text-slate-300 hover:border-slate-500 hover:text-white disabled:opacity-50"
+                    >
+                      Reset to Global
+                    </button>
+                  )}
+                </div>
+              )}
 
               <div className="space-y-2">
                 {sensorTypes.map((type) => {
@@ -242,6 +348,8 @@ export function OperationsPanel({
                     enabled: false,
                     op: meta.kind === "boolean" ? "eq" : "gte",
                     value: meta.kind === "boolean" ? 1 : 0,
+                    hysteresis: 0,
+                    debounceCount: 1,
                   };
                   const displayUnit = latestBySensor[type]?.unit ?? meta.unit;
 
@@ -264,52 +372,104 @@ export function OperationsPanel({
                         </span>
                       </label>
 
-                      {meta.kind === "boolean" ? (
-                        <span className="font-mono text-[11px] text-slate-400">
-                          Alarm on active state
-                        </span>
-                      ) : (
-                        <div className="flex items-center gap-1.5">
-                          <select
-                            aria-label={`${meta.label} comparison`}
-                            value={rule.op}
-                            onChange={(e) =>
-                              updateRule(type, { op: e.target.value as ThresholdOp })
-                            }
-                            className="rounded border border-panel-border bg-panel-surface px-1.5 py-1 font-mono text-slate-200"
-                          >
-                            <option value="gte">≥</option>
-                            <option value="lte">≤</option>
-                          </select>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {meta.kind === "boolean" ? (
+                          <span className="font-mono text-[11px] text-slate-400">
+                            Active = 1
+                          </span>
+                        ) : (
+                          <>
+                            <div className="flex items-center gap-1">
+                              <select
+                                aria-label={`${meta.label} comparison`}
+                                value={rule.op}
+                                onChange={(e) =>
+                                  updateRule(type, { op: e.target.value as ThresholdOp })
+                                }
+                                className="rounded border border-panel-border bg-panel-surface px-1.5 py-1 font-mono text-slate-200"
+                              >
+                                <option value="gte">≥</option>
+                                <option value="lte">≤</option>
+                              </select>
+                              <input
+                                aria-label={`${meta.label} threshold value`}
+                                type="number"
+                                step={meta.step ?? 0.5}
+                                value={rule.value}
+                                onChange={(e) =>
+                                  updateRule(type, { value: Number(e.target.value) })
+                                }
+                                className="w-16 rounded border border-panel-border bg-panel-surface px-2 py-1 font-mono text-slate-100"
+                              />
+                              {displayUnit && (
+                                <span className="w-7 font-mono text-slate-400">
+                                  {displayUnit}
+                                </span>
+                              )}
+                            </div>
+
+                            <label
+                              className="flex items-center gap-1 text-[11px] text-slate-400"
+                              title="Deadband before clearing an active alarm"
+                            >
+                              <span>Hyst</span>
+                              <input
+                                aria-label={`${meta.label} hysteresis`}
+                                type="number"
+                                min={0}
+                                step={meta.step ?? 0.5}
+                                value={rule.hysteresis ?? 0}
+                                onChange={(e) =>
+                                  updateRule(type, {
+                                    hysteresis: Math.max(0, Number(e.target.value)),
+                                  })
+                                }
+                                className="w-14 rounded border border-panel-border bg-panel-surface px-1.5 py-1 font-mono text-slate-100"
+                              />
+                            </label>
+                          </>
+                        )}
+
+                        <label
+                          className="flex items-center gap-1 text-[11px] text-slate-400"
+                          title="Consecutive breaching polls required to trigger alarm"
+                        >
+                          <span>Samples</span>
                           <input
-                            aria-label={`${meta.label} threshold value`}
+                            aria-label={`${meta.label} debounce samples`}
                             type="number"
-                            step={meta.step ?? 0.5}
-                            value={rule.value}
+                            min={1}
+                            max={20}
+                            step={1}
+                            value={rule.debounceCount ?? 1}
                             onChange={(e) =>
-                              updateRule(type, { value: Number(e.target.value) })
+                              updateRule(type, {
+                                debounceCount: Math.max(
+                                  1,
+                                  Math.min(20, Math.floor(Number(e.target.value) || 1))
+                                ),
+                              })
                             }
-                            className="w-20 rounded border border-panel-border bg-panel-surface px-2 py-1 font-mono text-slate-100"
+                            className="w-12 rounded border border-panel-border bg-panel-surface px-1.5 py-1 font-mono text-slate-100"
                           />
-                          {displayUnit && (
-                            <span className="w-8 font-mono text-slate-400">
-                              {displayUnit}
-                            </span>
-                          )}
-                        </div>
-                      )}
+                        </label>
+                      </div>
                     </div>
                   );
                 })}
               </div>
 
-              <div className="flex items-center gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-3 pt-1">
                 <button
                   type="submit"
                   disabled={saving}
                   className="rounded bg-status-ok px-3 py-1.5 font-medium text-panel-bg hover:opacity-90 disabled:opacity-50"
                 >
-                  {saving ? "Saving..." : "Save Thresholds"}
+                  {saving
+                    ? "Saving..."
+                    : editScope === "global"
+                    ? "Save Global Thresholds"
+                    : `Save ${editScope} Override`}
                 </button>
                 {savedMsg && <span className="text-status-ok">{savedMsg}</span>}
               </div>

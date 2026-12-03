@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { isDashboardRequestAuthenticated } from "@/lib/auth";
 import { readingBus } from "@/lib/eventBus";
+import { ensureOfflineMonitorStarted } from "@/lib/offlineMonitor";
 import type { StreamPacket } from "@/types/sensor";
 
 export const dynamic = "force-dynamic"; // never cache a live stream
@@ -9,6 +10,8 @@ export async function GET(req: NextRequest) {
   if (!isDashboardRequestAuthenticated(req)) {
     return new Response("unauthorized", { status: 401 });
   }
+
+  ensureOfflineMonitorStarted();
 
   const encoder = new TextEncoder();
 
