@@ -1,0 +1,124 @@
+import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { isValidApiKey } from "@/lib/auth";
+import { dispatchExternalAlerts } from "@/lib/alerts";
+import { ingestBatch } from "@/lib/db";
+import { readingBus } from "@/lib/eventBus";
+
+const sensorEnum = z.enum(["temperature", "humidity", "water_level", "vibration"]);
+const powerModeEnum = z.enum(["usb", "mains", "battery", "deep_sleep"]);
+
+const readingItemSchema = z.object({
+  sensor_type: sensorEnum,
+  value: z.number().finite(),
+  raw_value: z.number().finite().optional(),
+  unit: z.string().min(1).max(16),
+  alarm: z.boolean().optional(),
+});
+
+// Accepts both legacy single-reading POSTs and low-latency batched payloads.
+const ingestSchema = z.union([
+  z.object({
+    device_id: z.string().min(1).max(64),
+    label: z.string().max(64).optional(),
+    rssi_dbm: z.number().int().min(-120).max(0).optional(),
+    battery_v: z.number().finite().min(0).max(30).optional(),
+    battery_pct: z.number().finite().min(0).max(100).optional(),
+    power_mode: powerModeEnum.optional(),
+    uptime_s: z.number().int().min(0).optional(),
+    last_rtt_ms: z.number().finite().min(0).max(60000).optional(),
+    sample_age_ms: z.number().finite().min(0).max(60000).optional(),
+    readings: z.array(readingItemSchema).min(1).max(16),
+  }),
+  z.object({
+    device_id: z.string().min(1).max(64),
+    label: z.string().max(64).optional(),
+    sensor_type: sensorEnum,
+    value: z.number().finite(),
+    raw_value: z.number().finite().optional(),
+    unit: z.string().min(1).max(16),
+    alarm: z.boolean().optional(),
+    rssi_dbm: z.number().int().min(-120).max(0).optional(),
+    battery_v: z.number().finite().min(0).max(30).optional(),
+    battery_pct: z.number().finite().min(0).max(100).optional(),
+    power_mode: powerModeEnum.optional(),
+    uptime_s: z.number().int().min(0).optional(),
+    last_rtt_ms: z.number().finite().min(0).max(60000).optional(),
+    sample_age_ms: z.number().finite().min(0).max(60000).optional(),
+  }),
+]);
+
+export async function POST(req: NextRequest) {
+  const apiKey = req.headers.get("x-api-key");
+  if (!isValidApiKey(apiKey)) {
+    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: "invalid json" }, { status: 400 });
+  }
+
+  const parsed = ingestSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "invalid payload", details: parsed.error.flatten() },
+      { status: 400 }
+    );
+  }
+
+  const data = parsed.data;
+  const items =
+    "readings" in data
+      ? data.readings.map((r) => ({
+          sensorType: r.sensor_type,
+          value: r.value,
+          rawValue: r.raw_value ?? null,
+          unit: r.unit,
+          alarm: r.alarm,
+        }))
+      : [
+          {
+            sensorType: data.sensor_type,
+            value: data.value,
+            rawValue: data.raw_value ?? null,
+            unit: data.unit,
+            alarm: data.alarm,
+          },
+        ];
+
+  const result = ingestBatch({
+    deviceId: data.device_id,
+    label: data.label,
+    rssiDbm: data.rssi_dbm ?? null,
+    batteryV: data.battery_v ?? null,
+    batteryPct: data.battery_pct ?? null,
+    powerMode: data.power_mode,
+    uptimeS: data.uptime_s ?? null,
+    lastRttMs: data.last_rtt_ms ?? null,
+    sampleAgeMs: data.sample_age_ms ?? null,
+    items,
+  });
+
+  readingBus.publish({
+    type: "telemetry",
+    device: result.device,
+    readings: result.readings,
+    events: result.events,
+  });
+
+  if (result.events.length > 0) {
+    void dispatchExternalAlerts(result.events);
+  }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      count: result.readings.length,
+      ingest_ms: result.ingestMs,
+    },
+    { status: 201 }
+  );
+}
