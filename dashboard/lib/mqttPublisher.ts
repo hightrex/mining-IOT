@@ -102,12 +102,15 @@ export async function publishRetainedMessages(
   return new Promise((resolve) => {
     let settled = false;
     let rxBuffer = Buffer.alloc(0);
+    const pendingAcks = new Set<number>();
 
     const finish = (published: boolean, reason?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (!socket.destroyed) socket.destroy();
+      if (!published && !socket.destroyed) {
+        socket.destroy();
+      }
       resolve(reason ? { published, reason } : { published });
     };
 
@@ -128,7 +131,11 @@ export async function publishRetainedMessages(
 
     socket.on("data", (chunk) => {
       rxBuffer = Buffer.concat([rxBuffer, chunk]);
-      const { packets, remaining } = decodeMqttPackets(rxBuffer);
+      const { packets, remaining, error } = decodeMqttPackets(rxBuffer);
+      if (error) {
+        finish(false, error);
+        return;
+      }
       rxBuffer = Buffer.from(remaining);
 
       for (const pkt of packets) {
@@ -138,21 +145,38 @@ export async function publishRetainedMessages(
             finish(false, `connack_${returnCode}`);
             return;
           }
-          for (const msg of messages) {
+          for (let i = 0; i < messages.length; i++) {
+            const msg = messages[i]!;
+            const packetId = i + 1;
+            pendingAcks.add(packetId);
             socket.write(
-              buildPublishPacket(msg.topic, msg.payload, { retain: true })
+              buildPublishPacket(msg.topic, msg.payload, {
+                retain: true,
+                qos: 1,
+                packetId,
+              })
             );
           }
-          socket.write(buildDisconnectPacket(), () => {
-            finish(true);
-          });
-          return;
+        } else if (pkt.type === 4 && pkt.body.length >= 2) {
+          const ackId = pkt.body.readUInt16BE(0);
+          pendingAcks.delete(ackId);
+          if (pendingAcks.size === 0) {
+            socket.write(buildDisconnectPacket(), () => {
+              socket.end();
+              finish(true);
+            });
+            return;
+          }
         }
       }
     });
 
     socket.on("error", (err) => {
       finish(false, err.message);
+    });
+
+    socket.on("close", () => {
+      finish(false, "closed_before_ack");
     });
   });
 }

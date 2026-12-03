@@ -1,5 +1,9 @@
 import { NextRequest } from "next/server";
-import { isDashboardRequestAuthenticated } from "@/lib/auth";
+import {
+  isDashboardRequestAuthenticated,
+  SESSION_COOKIE,
+  verifySessionToken,
+} from "@/lib/auth";
 import { readingBus } from "@/lib/eventBus";
 import { ensureOfflineMonitorStarted } from "@/lib/offlineMonitor";
 import type { StreamPacket } from "@/types/sensor";
@@ -13,38 +17,55 @@ export async function GET(req: NextRequest) {
 
   ensureOfflineMonitorStarted();
 
+  const token = req.cookies.get(SESSION_COOKIE)?.value;
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream({
     start(controller) {
-      const send = (packet: StreamPacket) => {
-        try {
-          const chunk = `data: ${JSON.stringify(packet)}\n\n`;
-          controller.enqueue(encoder.encode(chunk));
-        } catch {
-          // Ignore enqueue after close
-        }
-      };
+      let closed = false;
+      let heartbeat: NodeJS.Timeout | undefined;
 
-      readingBus.on("packet", send);
-
-      const heartbeat = setInterval(() => {
-        try {
-          controller.enqueue(encoder.encode(`: heartbeat\n\n`));
-        } catch {
-          clearInterval(heartbeat);
-        }
-      }, 15000);
-
-      req.signal.addEventListener("abort", () => {
-        clearInterval(heartbeat);
+      const closeStream = () => {
+        if (closed) return;
+        closed = true;
+        if (heartbeat) clearInterval(heartbeat);
         readingBus.off("packet", send);
         try {
           controller.close();
         } catch {
           // Already closed
         }
-      });
+      };
+
+      const send = (packet: StreamPacket) => {
+        if (closed) return;
+        if (!verifySessionToken(token)) {
+          closeStream();
+          return;
+        }
+        try {
+          const chunk = `data: ${JSON.stringify(packet)}\n\n`;
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          closeStream();
+        }
+      };
+
+      readingBus.on("packet", send);
+
+      heartbeat = setInterval(() => {
+        if (!verifySessionToken(token)) {
+          closeStream();
+          return;
+        }
+        try {
+          controller.enqueue(encoder.encode(`: heartbeat\n\n`));
+        } catch {
+          closeStream();
+        }
+      }, 15000);
+
+      req.signal.addEventListener("abort", closeStream);
     },
   });
 

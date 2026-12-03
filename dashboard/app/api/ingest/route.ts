@@ -44,7 +44,14 @@ const ingestSchema = z.union([
     last_rtt_ms: z.number().finite().min(0).max(60000).optional(),
     sample_age_ms: z.number().finite().min(0).max(60000).optional(),
     recorded_at: z.string().max(64).optional(),
-    readings: z.array(readingItemSchema).min(1).max(32),
+    readings: z
+      .array(readingItemSchema)
+      .min(1)
+      .max(32)
+      .refine(
+        (arr) => new Set(arr.map((r) => r.sensor_type)).size === arr.length,
+        "duplicate sensor_type entries in readings batch"
+      ),
   }),
   z.object({
     device_id: deviceIdSchema,

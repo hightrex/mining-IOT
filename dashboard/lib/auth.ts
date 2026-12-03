@@ -1,9 +1,15 @@
 import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import type { NextRequest } from "next/server";
+import {
+  createSessionRecord,
+  hasActiveSession,
+  revokeSessionRecord,
+} from "@/lib/db";
 
 const SESSION_COOKIE = "mom_session";
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hour shift-length session
 const COMPARE_KEY = randomBytes(32);
+const RAW_TOKEN_REGEX = /^[A-Za-z0-9_-]{32,128}$/;
 
 export function constantTimeEqual(a: string, b: string): boolean {
   const macA = createHmac("sha256", COMPARE_KEY).update(a).digest();
@@ -19,33 +25,77 @@ function getSessionSecret(): string {
   return secret;
 }
 
+function hashSessionToken(rawToken: string): string {
+  return createHmac("sha256", getSessionSecret())
+    .update(`session:v2:${rawToken}`)
+    .digest("hex");
+}
+
 /**
- * Session token format: "<expiryEpochMs>.<hmacSignature>"
- * We sign the expiry rather than storing server-side session state, which
- * keeps the demo stateless and easy to reason about in an interview.
+ * Generates an opaque 256-bit session token and stores its HMAC digest in
+ * SQLite so sessions can be revoked immediately on logout or expiry.
  */
-export function createSessionToken(): string {
-  const expiry = Date.now() + SESSION_TTL_MS;
-  const signature = sign(String(expiry));
-  return `${expiry}.${signature}`;
+export function createSessionToken(username = "admin"): string {
+  const rawToken = randomBytes(32).toString("base64url");
+  const expiresAtMs = Date.now() + SESSION_TTL_MS;
+  createSessionRecord(hashSessionToken(rawToken), username, expiresAtMs);
+  return rawToken;
 }
 
 export function verifySessionToken(token: string | undefined): boolean {
-  if (!token) return false;
-  const parts = token.split(".");
-  if (parts.length !== 2) return false;
-  const [expiryStr, signature] = parts;
-  if (!expiryStr || !signature || !/^\d+$/.test(expiryStr)) return false;
-
-  const expected = sign(expiryStr);
-  if (!constantTimeEqual(signature, expected)) return false;
-
-  const expiry = Number(expiryStr);
-  return Number.isFinite(expiry) && Date.now() < expiry;
+  if (!token || !RAW_TOKEN_REGEX.test(token)) return false;
+  return hasActiveSession(hashSessionToken(token));
 }
 
-function sign(value: string): string {
-  return createHmac("sha256", getSessionSecret()).update(value).digest("hex");
+export function revokeSessionToken(token: string | undefined): void {
+  if (!token || !RAW_TOKEN_REGEX.test(token)) return;
+  revokeSessionRecord(hashSessionToken(token));
+}
+
+export function isHttpsRequest(req: NextRequest): boolean {
+  if (process.env.FORCE_SECURE_COOKIE === "1") return true;
+  const forwardedProto = req.headers
+    .get("x-forwarded-proto")
+    ?.split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  if (forwardedProto === "https") return true;
+  return req.nextUrl.protocol === "https:";
+}
+
+export function isSameOriginRequest(req: NextRequest): boolean {
+  const expectedHost = (
+    req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
+    req.headers.get("host") ||
+    req.nextUrl.host
+  ).toLowerCase();
+
+  if (!expectedHost) return false;
+
+  const origin = req.headers.get("origin");
+  if (origin !== null) {
+    try {
+      return new URL(origin).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  const referer = req.headers.get("referer");
+  if (referer !== null) {
+    try {
+      return new URL(referer).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  const secFetchSite = req.headers.get("sec-fetch-site")?.toLowerCase();
+  if (secFetchSite !== undefined) {
+    return secFetchSite === "same-origin";
+  }
+
+  return false;
 }
 
 export function isDashboardRequestAuthenticated(req: NextRequest): boolean {

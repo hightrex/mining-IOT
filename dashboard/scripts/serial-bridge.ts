@@ -192,6 +192,7 @@ async function publishBatch(
         "X-API-Key": apiKey,
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000),
     });
     const rttMs = Number((performance.now() - start).toFixed(1));
     if (!res.ok) {
@@ -244,12 +245,23 @@ async function main() {
   console.log(`Serial bridge listening on ${port} @ ${baud} baud -> ${ingestUrl}`);
   console.log(`Device ID: ${deviceId} — Ctrl+C to stop.`);
 
+  const MAX_SERIAL_BUFFER = 65_536;
+  const MAX_QUEUE_DEPTH = 32;
   const stream = fs.createReadStream(port, { encoding: "utf-8" });
   let buffer = "";
   let lastRttMs: number | undefined;
+  let sendTail: Promise<void> = Promise.resolve();
+  let queueDepth = 0;
 
   stream.on("data", (chunk: string | Buffer) => {
     buffer += chunk.toString();
+    if (buffer.length > MAX_SERIAL_BUFFER) {
+      console.warn(
+        `Serial buffer exceeded ${MAX_SERIAL_BUFFER} bytes without newline — discarding`
+      );
+      buffer = "";
+      return;
+    }
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? "";
 
@@ -260,16 +272,30 @@ async function main() {
         continue;
       }
 
-      void (async () => {
-        const rtt = await publishBatch(ingestUrl, apiKey, batch);
-        if (rtt !== null) lastRttMs = rtt;
-        const summary = batch.readings!
-          .map((p) => `${p.sensor_type}=${p.value}${p.unit}${p.alarm ? "!" : ""}`)
-          .join(" ");
-        console.log(
-          `[${new Date().toLocaleTimeString()}] ${summary} (${rtt !== null ? `RTT ${rtt}ms` : "failed"})`
-        );
-      })();
+      if (queueDepth >= MAX_QUEUE_DEPTH) {
+        console.warn(`Serial send queue full (${MAX_QUEUE_DEPTH}) — dropping batch`);
+        continue;
+      }
+
+      queueDepth++;
+      sendTail = sendTail
+        .then(async () => {
+          batch.last_rtt_ms = lastRttMs;
+          const rtt = await publishBatch(ingestUrl, apiKey, batch);
+          if (rtt !== null) lastRttMs = rtt;
+          const summary = batch.readings!
+            .map((p) => `${p.sensor_type}=${p.value}${p.unit}${p.alarm ? "!" : ""}`)
+            .join(" ");
+          console.log(
+            `[${new Date().toLocaleTimeString()}] ${summary} (${rtt !== null ? `RTT ${rtt}ms` : "failed"})`
+          );
+        })
+        .catch((err) => {
+          console.error("Serial publish queue error:", err);
+        })
+        .finally(() => {
+          queueDepth--;
+        });
     }
   });
 

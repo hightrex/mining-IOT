@@ -3,6 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { NextRequest } from "next/server";
+import { csvCell } from "../lib/csv";
+import {
+  checkLoginRateLimit,
+  clearLoginFailures,
+  recordLoginFailure,
+} from "../lib/rateLimit";
 import {
   getWarningThreshold,
   isPreAlarmWarning,
@@ -354,7 +361,7 @@ test("getLatestReadings returns per-device latest readings so one node never mas
   assert.equal(betaTemp.alarm, false);
 });
 
-test("auth helpers fail closed when credentials unset and reject malformed tokens", () => {
+test("auth helpers fail closed, support revocable sessions, CSRF origin checks, and rate limiting", () => {
   const prevSecret = process.env.SESSION_SECRET;
   const prevKey = process.env.INGEST_API_KEY;
   process.env.SESSION_SECRET = "test-session-secret";
@@ -368,18 +375,156 @@ test("auth helpers fail closed when credentials unset and reject malformed token
     assert.equal(authMod.isValidApiKey("super-secret-ingest-key"), true);
     assert.equal(authMod.isValidApiKey("super-secret-ingest-ke"), false);
 
-    const token = authMod.createSessionToken();
+    const token = authMod.createSessionToken("operator-1");
     assert.equal(authMod.verifySessionToken(token), true);
     assert.equal(authMod.verifySessionToken(`${token}.extra`), false);
+    assert.equal(authMod.verifySessionToken("bad-token"), false);
 
-    const [, sig] = token.split(".");
-    assert.equal(authMod.verifySessionToken(`notanumber.${sig}`), false);
+    authMod.revokeSessionToken(token);
+    assert.equal(authMod.verifySessionToken(token), false);
+
     assert.equal(authMod.constantTimeEqual("abc", "abc"), true);
     assert.equal(authMod.constantTimeEqual("abc", "abcd"), false);
+
+    const sameOriginReq = new NextRequest("http://127.0.0.1:3000/api/login", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:3000",
+        origin: "http://127.0.0.1:3000",
+      },
+    });
+    assert.equal(authMod.isSameOriginRequest(sameOriginReq), true);
+
+    const crossOriginReq = new NextRequest("http://127.0.0.1:3000/api/login", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:3000",
+        origin: "http://evil.example:3000",
+      },
+    });
+    assert.equal(authMod.isSameOriginRequest(crossOriginReq), false);
+
+    const noOriginReq = new NextRequest("http://127.0.0.1:3000/api/login", {
+      method: "POST",
+      headers: { host: "127.0.0.1:3000" },
+    });
+    assert.equal(authMod.isSameOriginRequest(noOriginReq), false);
+
+    const proxiedHttpsReq = new NextRequest("http://127.0.0.1:3000/api/login", {
+      headers: { "x-forwarded-proto": "https" },
+    });
+    assert.equal(authMod.isHttpsRequest(proxiedHttpsReq), true);
+
+    const testIp = "198.51.100.77";
+    clearLoginFailures(testIp);
+    for (let i = 0; i < 10; i++) {
+      assert.equal(checkLoginRateLimit(testIp).allowed, true);
+      recordLoginFailure(testIp);
+    }
+    const blocked = checkLoginRateLimit(testIp);
+    assert.equal(blocked.allowed, false);
+    assert.ok((blocked.retryAfterSec ?? 0) > 0);
+    clearLoginFailures(testIp);
+    assert.equal(checkLoginRateLimit(testIp).allowed, true);
   } finally {
     if (prevSecret === undefined) delete process.env.SESSION_SECRET;
     else process.env.SESSION_SECRET = prevSecret;
     if (prevKey === undefined) delete process.env.INGEST_API_KEY;
     else process.env.INGEST_API_KEY = prevKey;
   }
+});
+
+test("partial global threshold updates preserve previously saved rules and env overrides", () => {
+  const prevTempEnv = process.env.TEMP_ALARM_C;
+  process.env.TEMP_ALARM_C = "51";
+  try {
+    dbMod.default.prepare("DELETE FROM settings WHERE key = 'thresholds'").run();
+
+    // Env override applies when temperature hasn't been saved in DB
+    assert.equal(getGlobalThresholds().temperature?.value, 51);
+
+    // Partial update to water_level must NOT clobber TEMP_ALARM_C env override
+    updateThresholds({
+      water_level: { enabled: true, op: "gte", value: 65, hysteresis: 3, debounceCount: 2 },
+    });
+    assert.equal(getGlobalThresholds().temperature?.value, 51);
+    assert.equal(getGlobalThresholds().water_level?.value, 65);
+
+    // Subsequent partial update to humidity must preserve saved water_level (65)
+    updateThresholds({
+      humidity: { enabled: true, op: "gte", value: 92 },
+    });
+    const afterSecond = getGlobalThresholds();
+    assert.equal(afterSecond.temperature?.value, 51);
+    assert.equal(afterSecond.water_level?.value, 65);
+    assert.equal(afterSecond.humidity?.value, 92);
+  } finally {
+    if (prevTempEnv === undefined) delete process.env.TEMP_ALARM_C;
+    else process.env.TEMP_ALARM_C = prevTempEnv;
+  }
+});
+
+test("getHistory spans full 7d window above 5000 rows and bounds sustained alarm plateaus", () => {
+  updateThresholds({
+    temperature: { enabled: true, op: "gte", value: 40, hysteresis: 0, debounceCount: 1 },
+  });
+
+  const nowMs = Date.now();
+  const deviceId = "node-7d-span";
+  const stmt = dbMod.default.prepare(
+    `INSERT INTO readings (device_id, sensor_type, value, raw_value, unit, alarm, sample_age_ms, timestamp)
+     VALUES (?, 'temperature', ?, NULL, 'C', ?, 10, ?)`
+  );
+
+  // Insert 5500 rows spanning 7 days (all in alarm state to also test plateau bounding)
+  const startMs = nowMs - 6.5 * 24 * 60 * 60 * 1000;
+  const stepMs = (6.5 * 24 * 60 * 60 * 1000) / 5500;
+  const insertMany = dbMod.default.transaction(() => {
+    for (let i = 0; i < 5500; i++) {
+      const ts = new Date(startMs + i * stepMs).toISOString();
+      stmt.run(deviceId, 45 + (i % 5), 1, ts);
+    }
+  });
+  insertMany();
+
+  const since7d = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const hist = getHistory("temperature", 60, deviceId, since7d);
+  assert.ok(hist.length > 100 && hist.length <= 400);
+  const newestHistMs = Date.parse(hist[hist.length - 1]!.timestamp);
+  // Must include points near `nowMs`, not chopped at ~6.9h after startMs
+  assert.ok(nowMs - newestHistMs < 2 * 60 * 60 * 1000);
+});
+
+test("csvCell neutralizes formula and CR row injections", () => {
+  assert.equal(csvCell("=CMD()"), "'=CMD()");
+  assert.equal(csvCell("+1+1"), "'+1+1");
+  assert.equal(csvCell("-2+3"), "'-2+3");
+  assert.equal(csvCell("@SUM(A1)"), "'@SUM(A1)");
+  assert.equal(csvCell("\tcmd"), "'\tcmd");
+  assert.equal(csvCell("safe\rforged,row"), "\"safe\rforged,row\"");
+  assert.equal(csvCell("esp32-mine-01"), "esp32-mine-01");
+});
+
+test("out-of-order historical reading does not overwrite newer getLatestReadings", () => {
+  const nowMs = Date.now();
+  const liveIso = new Date(nowMs - 5_000).toISOString();
+  const staleIso = new Date(nowMs - 120_000).toISOString();
+
+  ingestBatch({
+    deviceId: "node-chrono",
+    recordedAt: liveIso,
+    items: [{ sensorType: "temperature", value: 31.5, unit: "C" }],
+  });
+  ingestBatch({
+    deviceId: "node-chrono",
+    recordedAt: staleIso,
+    items: [{ sensorType: "temperature", value: 19.0, unit: "C" }],
+  });
+
+  const latest = getLatestReadings("node-chrono").find(
+    (r) => r.sensorType === "temperature"
+  );
+  assert.ok(latest);
+  assert.equal(latest.value, 31.5);
+  assert.equal(latest.timestamp, liveIso);
 });

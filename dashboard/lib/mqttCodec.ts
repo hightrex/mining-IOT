@@ -1,5 +1,10 @@
+export const MAX_MQTT_PACKET_SIZE = 65_536;
+
 export function encodeString(str: string): Buffer {
   const buf = Buffer.from(str, "utf-8");
+  if (buf.length > 0xffff) {
+    throw new RangeError("MQTT string exceeds 65535 UTF-8 bytes");
+  }
   const len = Buffer.alloc(2);
   len.writeUInt16BE(buf.length, 0);
   return Buffer.concat([len, buf]);
@@ -70,10 +75,25 @@ export function buildPubackPacket(packetId: number): Buffer {
 export function buildPublishPacket(
   topic: string,
   payload: string,
-  options: { retain?: boolean } = {}
+  options: { retain?: boolean; qos?: 0 | 1; packetId?: number } = {}
 ): Buffer {
-  const headerByte = 0x30 | (options.retain ? 0x01 : 0x00); // QoS 0
-  const body = Buffer.concat([encodeString(topic), Buffer.from(payload, "utf-8")]);
+  const qos = options.qos ?? 0;
+  const retainBit = options.retain ? 0x01 : 0x00;
+  const parts: Buffer[] = [encodeString(topic)];
+
+  if (qos === 1) {
+    const packetId = options.packetId;
+    if (!Number.isInteger(packetId) || packetId! < 1 || packetId! > 0xffff) {
+      throw new RangeError("QoS 1 PUBLISH requires a packetId in 1..65535");
+    }
+    const idBuf = Buffer.alloc(2);
+    idBuf.writeUInt16BE(packetId!, 0);
+    parts.push(idBuf);
+  }
+
+  parts.push(Buffer.from(payload, "utf-8"));
+  const headerByte = (qos === 1 ? 0x32 : 0x30) | retainBit;
+  const body = Buffer.concat(parts);
   return Buffer.concat([Buffer.from([headerByte]), encodeRemainingLength(body.length), body]);
 }
 
@@ -81,9 +101,13 @@ export function buildDisconnectPacket(): Buffer {
   return Buffer.from([0xe0, 0x00]);
 }
 
-export function decodeMqttPackets(buffer: Buffer): {
+export function decodeMqttPackets(
+  buffer: Buffer,
+  maxPacketSize = MAX_MQTT_PACKET_SIZE
+): {
   packets: Array<{ type: number; flags: number; body: Buffer }>;
   remaining: Buffer;
+  error?: string;
 } {
   const packets: Array<{ type: number; flags: number; body: Buffer }> = [];
   let offset = 0;
@@ -97,6 +121,7 @@ export function decodeMqttPackets(buffer: Buffer): {
     let remainingLength = 0;
     let pos = offset + 1;
     let encodedByte = 0;
+    let varintBytes = 0;
     let incomplete = false;
 
     do {
@@ -105,9 +130,25 @@ export function decodeMqttPackets(buffer: Buffer): {
         break;
       }
       encodedByte = buffer[pos++]!;
+      varintBytes++;
+      if (varintBytes === 4 && (encodedByte & 128) !== 0) {
+        return {
+          packets,
+          remaining: Buffer.alloc(0),
+          error: "malformed remaining length",
+        };
+      }
       remainingLength += (encodedByte & 127) * multiplier;
       multiplier *= 128;
     } while ((encodedByte & 128) !== 0);
+
+    if (remainingLength > maxPacketSize) {
+      return {
+        packets,
+        remaining: Buffer.alloc(0),
+        error: "packet exceeds max size",
+      };
+    }
 
     if (incomplete || pos + remainingLength > buffer.length) {
       break;

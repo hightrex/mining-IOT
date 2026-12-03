@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isDashboardRequestAuthenticated } from "@/lib/auth";
+import {
+  isDashboardRequestAuthenticated,
+  isSameOriginRequest,
+} from "@/lib/auth";
 import { acknowledgeAlarms } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
 import { isValidDeviceId } from "@/types/sensor";
 
 export async function POST(req: NextRequest) {
+  if (!isSameOriginRequest(req)) {
+    return NextResponse.json({ error: "forbidden" }, { status: 403 });
+  }
   if (!isDashboardRequestAuthenticated(req)) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }

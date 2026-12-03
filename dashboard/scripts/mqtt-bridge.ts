@@ -100,6 +100,7 @@ async function postJson(
         "X-API-Key": apiKey,
       },
       body,
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
       console.error(`API error (${res.status} @ ${url}):`, await res.text().catch(() => ""));
@@ -165,6 +166,35 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
   let activeSocket: net.Socket | null = null;
   let reconnectTimer: NodeJS.Timeout | null = null;
 
+  const MAX_QUEUE_PER_DEVICE = 64;
+  const deviceQueues = new Map<string, { tail: Promise<void>; depth: number }>();
+
+  function enqueueForDevice(deviceId: string, task: () => Promise<void>): void {
+    const entry = deviceQueues.get(deviceId) ?? {
+      tail: Promise.resolve(),
+      depth: 0,
+    };
+    if (entry.depth >= MAX_QUEUE_PER_DEVICE) {
+      console.warn(
+        `[MQTT] Per-device queue full (${MAX_QUEUE_PER_DEVICE}) for "${deviceId}" — dropping packet`
+      );
+      return;
+    }
+    entry.depth++;
+    entry.tail = entry.tail
+      .then(task)
+      .catch((err) => {
+        console.error(`[MQTT] Queue task error for "${deviceId}":`, err);
+      })
+      .finally(() => {
+        entry.depth--;
+        if (entry.depth === 0) {
+          deviceQueues.delete(deviceId);
+        }
+      });
+    deviceQueues.set(deviceId, entry);
+  }
+
   function scheduleReconnect() {
     if (stopped || reconnectTimer) return;
     const waitMs = backoffMs;
@@ -194,22 +224,32 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
 
     let rxBuffer = Buffer.alloc(0);
     let awaitingPingResp = false;
-
+    let pingTimer: NodeJS.Timeout | null = null;
     const pingIntervalMs = Math.max(2000, Math.floor((keepaliveSec * 1000) * 0.65));
-    const pingTimer = setInterval(() => {
-      if (client.destroyed) return;
-      if (awaitingPingResp) {
-        console.warn("MQTT keepalive timeout (no PINGRESP) — resetting socket.");
-        client.destroy();
-        return;
-      }
-      awaitingPingResp = true;
-      client.write(Buffer.from([0xc0, 0x00])); // PINGREQ
-    }, pingIntervalMs);
+
+    function startPingTimer() {
+      if (pingTimer) clearInterval(pingTimer);
+      awaitingPingResp = false;
+      pingTimer = setInterval(() => {
+        if (client.destroyed) return;
+        if (awaitingPingResp) {
+          console.warn("MQTT keepalive timeout (no PINGRESP) — resetting socket.");
+          client.destroy();
+          return;
+        }
+        awaitingPingResp = true;
+        client.write(Buffer.from([0xc0, 0x00])); // PINGREQ
+      }, pingIntervalMs);
+    }
 
     client.on("data", (chunk) => {
       rxBuffer = Buffer.concat([rxBuffer, chunk]);
-      const { packets, remaining } = decodeMqttPackets(rxBuffer);
+      const { packets, remaining, error } = decodeMqttPackets(rxBuffer);
+      if (error) {
+        console.error(`MQTT protocol decode error (${error}) — resetting socket.`);
+        client.destroy();
+        return;
+      }
       rxBuffer = Buffer.from(remaining);
 
       for (const pkt of packets) {
@@ -222,6 +262,7 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
             return;
           }
           backoffMs = 1000;
+          startPingTimer();
           console.log(
             `MQTT CONNACK OK — subscribing to "${telemetryTopic}" & "${statusTopic}"`
           );
@@ -246,14 +287,13 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
             const state = msg.payload.trim().toLowerCase();
             if (state === "offline" || state === "online") {
               console.log(`[MQTT LWT ${msg.topic}] ${statusDeviceId} -> ${state}`);
-              void postJson(
-                statusUrl,
-                resolvedApiKey,
-                JSON.stringify({
-                  device_id: statusDeviceId,
-                  status: state,
-                  reason: state === "offline" ? "MQTT LWT disconnect" : "MQTT online",
-                })
+              const statusBody = JSON.stringify({
+                device_id: statusDeviceId,
+                status: state,
+                reason: state === "offline" ? "MQTT LWT disconnect" : "MQTT online",
+              });
+              enqueueForDevice(statusDeviceId, () =>
+                postJson(statusUrl, resolvedApiKey, statusBody)
               );
             }
             continue;
@@ -266,7 +306,9 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
           }
 
           console.log(`[MQTT ${msg.topic}] forwarding batch`);
-          void postJson(ingestUrl, resolvedApiKey, bound.payload);
+          enqueueForDevice(bound.deviceId, () =>
+            postJson(ingestUrl, resolvedApiKey, bound.payload)
+          );
         }
       }
     });
@@ -276,7 +318,10 @@ export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } 
     });
 
     client.on("close", () => {
-      clearInterval(pingTimer);
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
       if (activeSocket === client) activeSocket = null;
       if (!stopped) {
         console.log("MQTT connection closed.");

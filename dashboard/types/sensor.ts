@@ -404,11 +404,12 @@ export function normalizeThresholdRuleMap(raw: unknown): ThresholdConfig {
 }
 
 /**
- * Normalizes both legacy flat threshold objects ({ temperatureMax, ... })
- * and the dynamic ThresholdConfig map into a clean ThresholdConfig.
+ * Normalizes only the threshold rules explicitly present in `raw` (supporting
+ * both legacy 4-key objects and dynamic ThresholdConfig maps) without seeding
+ * defaults for omitted sensor types.
  */
-export function normalizeThresholds(raw: unknown): ThresholdConfig {
-  const result = getDefaultThresholds();
+export function normalizePartialThresholds(raw: unknown): ThresholdConfig {
+  const result: ThresholdConfig = {};
   if (!raw || typeof raw !== "object") return result;
 
   const obj = raw as Record<string, unknown>;
@@ -428,6 +429,14 @@ export function normalizeThresholds(raw: unknown): ThresholdConfig {
   }
 
   return { ...result, ...normalizeThresholdRuleMap(obj) };
+}
+
+/**
+ * Normalizes both legacy flat threshold objects ({ temperatureMax, ... })
+ * and the dynamic ThresholdConfig map into a clean ThresholdConfig.
+ */
+export function normalizeThresholds(raw: unknown): ThresholdConfig {
+  return { ...getDefaultThresholds(), ...normalizePartialThresholds(raw) };
 }
 
 export type HistoryWindow = "live" | "15m" | "1h" | "6h" | "24h" | "7d";

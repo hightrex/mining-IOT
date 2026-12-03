@@ -15,6 +15,7 @@ import {
   buildThresholdConfigMessages,
   publishRetainedMessages,
 } from "../lib/mqttPublisher";
+import { encodeString } from "../lib/mqttCodec";
 
 test("buildConnectPacket encodes clientId and optional credentials", () => {
   const anon = buildConnectPacket("node-1", undefined, undefined, 30);
@@ -169,6 +170,9 @@ test("buildThresholdConfigMessages and publishRetainedMessages deliver retained 
               payload: pub.payload,
               retain: (pkt.flags & 0x01) === 1,
             });
+            if (pub.packetId !== undefined) {
+              socket.write(buildPubackPacket(pub.packetId));
+            }
           }
         }
       }
@@ -191,6 +195,41 @@ test("buildThresholdConfigMessages and publishRetainedMessages deliver retained 
     const parsedGlobal = JSON.parse(received[0]!.payload);
     assert.equal(parsedGlobal.rules.temperature.hysteresis, 2);
     assert.equal(parsedGlobal.rules.temperature.debounce, 3);
+  } finally {
+    server.close();
+  }
+});
+
+test("decodeMqttPackets rejects >4-byte varint and oversized frames; encodeString guards length", () => {
+  // 5 continuation bytes -> malformed remaining length (must not leave buffer unconsumed)
+  const badVarint = Buffer.from([0x30, 0x80, 0x80, 0x80, 0x80, 0x01]);
+  const resVarint = decodeMqttPackets(badVarint);
+  assert.equal(resVarint.error, "malformed remaining length");
+  assert.equal(resVarint.remaining.length, 0);
+
+  // Valid 2-byte remaining length exceeding custom maxPacketSize
+  const tooBig = Buffer.from([0x30, 0x80, 0x02, 0x00]); // 256 bytes
+  const resSize = decodeMqttPackets(tooBig, 128);
+  assert.equal(resSize.error, "packet exceeds max size");
+  assert.equal(resSize.remaining.length, 0);
+
+  assert.throws(() => encodeString("a".repeat(65_536)), RangeError);
+});
+
+test("publishRetainedMessages resolves promptly if broker closes before CONNACK", async () => {
+  const server = net.createServer((socket) => {
+    socket.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as net.AddressInfo;
+  try {
+    const start = Date.now();
+    const res = await publishRetainedMessages(
+      [{ topic: "mine/config/thresholds", payload: "{}" }],
+      { host: "127.0.0.1", port: addr.port, timeoutMs: 3000 }
+    );
+    assert.equal(res.published, false);
+    assert.ok(Date.now() - start < 1000);
   } finally {
     server.close();
   }

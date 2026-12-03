@@ -670,12 +670,14 @@ void loop() {
     lastSampleMs = now;
     size_t len = buildTelemetryJson(txBuf, sizeof(txBuf));
 
-    if (mqttUp && mqtt.publish(topicTelemetry, txBuf, false)) {
+    // Preserve strict FIFO chronology when draining buffered offline batches.
+    if (queueCount == 0 && mqttUp && mqtt.publish(topicTelemetry, txBuf, false)) {
       Serial.printf("MQTT TX (%u bytes, RSSI %d dBm): %s\n",
                     (unsigned)len, WiFi.RSSI(), txBuf);
     } else {
       enqueueOfflineBatch(txBuf, len);
-      Serial.printf("Link offline — persisted batch (%u/%d)\n",
+      Serial.printf("%s — queued batch (%u/%d)\n",
+                    queueCount > 0 && mqttUp ? "Draining backlog" : "Link offline",
                     (unsigned)queueCount, fsReady ? OFFLINE_QUEUE_SIZE : RAM_FALLBACK_QUEUE_SIZE);
     }
 

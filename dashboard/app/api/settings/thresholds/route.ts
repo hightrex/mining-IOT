@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { isDashboardRequestAuthenticated, isValidApiKey } from "@/lib/auth";
+import {
+  isDashboardRequestAuthenticated,
+  isSameOriginRequest,
+  isValidApiKey,
+} from "@/lib/auth";
 import {
   clearDeviceThresholds,
   getDeviceThresholdOverrides,
@@ -75,6 +79,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
+  if (!isSameOriginRequest(req)) {
+    return NextResponse.json({ error: "forbidden" }, { status: 403 });
+  }
   if (!isDashboardRequestAuthenticated(req)) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }

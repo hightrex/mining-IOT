@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isDashboardRequestAuthenticated } from "@/lib/auth";
+import { csvCell } from "@/lib/csv";
 import {
   getAllHistories,
   getHistory,
@@ -99,11 +100,4 @@ export async function GET(req: NextRequest) {
   const latest = getLatestReadings(deviceId);
   const sensorTypes = getSensorTypes(deviceId);
   return NextResponse.json({ latest, sensorTypes });
-}
-
-function csvCell(value: string): string {
-  if (/[,"\n]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
-  }
-  return value;
 }
