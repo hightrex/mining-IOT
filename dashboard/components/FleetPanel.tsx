@@ -10,6 +10,7 @@ interface FleetPanelProps {
 }
 
 function getLiveStatus(device: DeviceTelemetry, nowMs: number): DeviceStatus {
+  if (device.linkState === "offline") return "offline";
   const ageMs = Math.max(0, nowMs - Date.parse(device.lastSeen));
   if (device.powerMode === "deep_sleep") {
     if (ageMs <= 120_000) return "online";

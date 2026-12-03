@@ -1,15 +1,25 @@
-import type { SensorReading, SensorType } from "@/types/sensor";
-import { SENSOR_META } from "@/types/sensor";
+import {
+  getSensorMeta,
+  type SensorReading,
+  type SensorThresholdRule,
+  type SensorType,
+} from "@/types/sensor";
 import { AlarmBadge } from "./AlarmBadge";
 
 interface SensorCardProps {
   sensorType: SensorType;
   reading: SensorReading | undefined;
+  thresholdRule?: SensorThresholdRule;
   nowMs: number;
 }
 
-export function SensorCard({ sensorType, reading, nowMs }: SensorCardProps) {
-  const meta = SENSOR_META[sensorType];
+export function SensorCard({
+  sensorType,
+  reading,
+  thresholdRule,
+  nowMs,
+}: SensorCardProps) {
+  const meta = getSensorMeta(sensorType, reading?.unit);
 
   if (!reading) {
     return (
@@ -28,13 +38,15 @@ export function SensorCard({ sensorType, reading, nowMs }: SensorCardProps) {
   }
 
   const displayValue =
-    reading.sensorType === "vibration"
+    meta.kind === "boolean"
       ? reading.value >= 1
         ? "Event detected"
         : "Stable"
       : `${reading.value.toFixed(1)} ${reading.unit}`;
 
   const ageSec = Math.max(0, Math.floor((nowMs - Date.parse(reading.timestamp)) / 1000));
+  const opSymbol =
+    thresholdRule?.op === "lte" ? "≤" : thresholdRule?.op === "eq" ? "=" : "≥";
 
   return (
     <div
@@ -54,11 +66,16 @@ export function SensorCard({ sensorType, reading, nowMs }: SensorCardProps) {
 
       <p className="font-mono text-3xl font-semibold text-slate-100">{displayValue}</p>
 
-      {reading.rawValue !== null && reading.rawValue !== undefined && (
-        <p className="mt-1 font-mono text-xs text-slate-400">
-          Raw ADC: {reading.rawValue}
-        </p>
-      )}
+      <div className="mt-1 flex flex-wrap items-center gap-x-3 font-mono text-xs text-slate-400">
+        {reading.rawValue !== null && reading.rawValue !== undefined && (
+          <span>Raw: {reading.rawValue}</span>
+        )}
+        {thresholdRule?.enabled && meta.kind === "numeric" && (
+          <span>
+            Limit: {opSymbol} {thresholdRule.value} {reading.unit}
+          </span>
+        )}
+      </div>
 
       <p className="mt-3 text-xs text-slate-500">{meta.useCase}</p>
       <p className="mt-2 text-xs text-slate-500" title={meta.calibrationNote}>

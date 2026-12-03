@@ -2,15 +2,16 @@
  * mqtt-bridge.ts
  * --------------
  * Zero-dependency MQTT 3.1.1 subscriber bridge that connects to an MQTT broker
- * (e.g., local Mosquitto on port 1883), subscribes to `mine/+/telemetry`, and
- * forwards incoming JSON batches to POST /api/ingest.
+ * (e.g., local Mosquitto on port 1883), subscribes to telemetry and LWT status
+ * topics (`mine/+/telemetry` and `mine/+/status`), and forwards them to the
+ * Next.js dashboard API (/api/ingest and /api/devices/status).
  *
- * Useful when moving beyond HTTP polling to persistent MQTT connections with
- * QoS 1 delivery and Last Will & Testament (LWT).
+ * Includes automatic exponential-backoff reconnect, keepalive watchdog, and
+ * optional MQTT username/password authentication.
  *
  * Usage:
  *   npm run mqtt-bridge
- *   MQTT_HOST=127.0.0.1 MQTT_PORT=1883 MQTT_TOPIC=mine/+/telemetry npm run mqtt-bridge
+ *   MQTT_HOST=127.0.0.1 MQTT_PORT=1883 npm run mqtt-bridge
  */
 import net from "net";
 import fs from "fs";
@@ -49,20 +50,45 @@ function encodeRemainingLength(length: number): Buffer {
   return Buffer.from(bytes);
 }
 
-export function buildConnectPacket(clientId: string): Buffer {
+export function buildConnectPacket(
+  clientId: string,
+  username?: string,
+  password?: string,
+  keepaliveSec = 30
+): Buffer {
+  let connectFlags = 0x02; // Clean Session
+  const payloadParts: Buffer[] = [encodeString(clientId)];
+
+  if (username) {
+    connectFlags |= 0x80;
+    payloadParts.push(encodeString(username));
+    if (password !== undefined) {
+      connectFlags |= 0x40;
+      payloadParts.push(encodeString(password));
+    }
+  }
+
+  const keepaliveHi = (keepaliveSec >> 8) & 0xff;
+  const keepaliveLo = keepaliveSec & 0xff;
+
   const variableHeader = Buffer.concat([
     encodeString("MQTT"),
-    Buffer.from([0x04, 0x02, 0x00, 30]), // protocol level 4 (3.1.1), clean session, keepalive 30s
+    Buffer.from([0x04, connectFlags, keepaliveHi, keepaliveLo]),
   ]);
-  const payload = encodeString(clientId);
+  const payload = Buffer.concat(payloadParts);
   const body = Buffer.concat([variableHeader, payload]);
   return Buffer.concat([Buffer.from([0x10]), encodeRemainingLength(body.length), body]);
 }
 
-export function buildSubscribePacket(packetId: number, topic: string): Buffer {
+export function buildSubscribePacket(
+  packetId: number,
+  topics: string | string[]
+): Buffer {
+  const topicList = Array.isArray(topics) ? topics : [topics];
   const idBuf = Buffer.alloc(2);
   idBuf.writeUInt16BE(packetId, 0);
-  const body = Buffer.concat([idBuf, encodeString(topic), Buffer.from([0x01])]);
+  const topicEntries = topicList.flatMap((t) => [encodeString(t), Buffer.from([0x01])]);
+  const body = Buffer.concat([idBuf, ...topicEntries]);
   return Buffer.concat([Buffer.from([0x82]), encodeRemainingLength(body.length), body]);
 }
 
@@ -136,81 +162,208 @@ export function parsePublishBody(
   return { topic, payload, packetId };
 }
 
-async function forwardToIngest(ingestUrl: string, apiKey: string, payloadJson: string) {
+export function extractStatusDeviceId(topic: string): string | null {
+  // Matches "<prefix>/<deviceId>/status" (default: "mine/<deviceId>/status")
+  const parts = topic.split("/").filter(Boolean);
+  if (parts.length >= 3 && parts[parts.length - 1] === "status") {
+    return parts[parts.length - 2] ?? null;
+  }
+  return null;
+}
+
+async function postJson(
+  url: string,
+  apiKey: string,
+  body: string
+): Promise<void> {
   try {
-    const res = await fetch(ingestUrl, {
+    const res = await fetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-API-Key": apiKey,
       },
-      body: payloadJson,
+      body,
     });
     if (!res.ok) {
-      console.error(`Ingest error (${res.status}):`, await res.text().catch(() => ""));
+      console.error(`API error (${res.status} @ ${url}):`, await res.text().catch(() => ""));
     }
   } catch (err) {
-    console.error("Failed to reach ingest endpoint:", err instanceof Error ? err.message : err);
+    console.error(
+      `Failed to reach ${url}:`,
+      err instanceof Error ? err.message : err
+    );
   }
 }
 
-function startBridge() {
+export interface BridgeConfig {
+  host?: string;
+  port?: number;
+  telemetryTopic?: string;
+  statusTopic?: string;
+  ingestUrl?: string;
+  statusUrl?: string;
+  apiKey?: string;
+  username?: string;
+  password?: string;
+  keepaliveSec?: number;
+}
+
+export function startBridge(overrides: BridgeConfig = {}): { stop: () => void } {
   const env = loadEnvLocal();
-  const apiKey = process.env.INGEST_API_KEY ?? env.INGEST_API_KEY;
-  const ingestUrl = process.env.INGEST_URL ?? "http://localhost:3000/api/ingest";
-  const host = process.env.MQTT_HOST ?? "127.0.0.1";
-  const port = Number(process.env.MQTT_PORT ?? 1883);
-  const topic = process.env.MQTT_TOPIC ?? "mine/+/telemetry";
+  const apiKey = overrides.apiKey ?? process.env.INGEST_API_KEY ?? env.INGEST_API_KEY;
+  const ingestUrl =
+    overrides.ingestUrl ?? process.env.INGEST_URL ?? "http://localhost:3000/api/ingest";
+  const statusUrl =
+    overrides.statusUrl ??
+    process.env.STATUS_URL ??
+    ingestUrl.replace(/\/api\/ingest\/?$/, "/api/devices/status");
+  const host = overrides.host ?? process.env.MQTT_HOST ?? "127.0.0.1";
+  const port = overrides.port ?? Number(process.env.MQTT_PORT ?? 1883);
+  const telemetryTopic =
+    overrides.telemetryTopic ?? process.env.MQTT_TOPIC ?? "mine/+/telemetry";
+  const statusTopic =
+    overrides.statusTopic ?? process.env.MQTT_STATUS_TOPIC ?? "mine/+/status";
+  const username = overrides.username ?? process.env.MQTT_USERNAME ?? env.MQTT_USERNAME;
+  const password = overrides.password ?? process.env.MQTT_PASSWORD ?? env.MQTT_PASSWORD;
+  const keepaliveSec = overrides.keepaliveSec ?? 30;
 
   if (!apiKey) {
     console.error("INGEST_API_KEY not found in .env.local.");
     process.exit(1);
   }
+  const resolvedApiKey: string = apiKey;
 
-  const client = net.createConnection({ host, port }, () => {
-    console.log(`Connected to MQTT broker ${host}:${port}, authenticating...`);
-    client.write(buildConnectPacket(`mine-dashboard-${process.pid}`));
-  });
+  let stopped = false;
+  let backoffMs = 1000;
+  let activeSocket: net.Socket | null = null;
+  let reconnectTimer: NodeJS.Timeout | null = null;
 
-  let rxBuffer = Buffer.alloc(0);
-  const pingTimer = setInterval(() => {
-    if (!client.destroyed) client.write(Buffer.from([0xc0, 0x00])); // PINGREQ
-  }, 20_000);
+  function scheduleReconnect() {
+    if (stopped || reconnectTimer) return;
+    const waitMs = backoffMs;
+    backoffMs = Math.min(backoffMs * 2, 30_000);
+    console.log(`Reconnecting to MQTT broker in ${(waitMs / 1000).toFixed(0)}s...`);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, waitMs);
+  }
 
-  client.on("data", (chunk) => {
-    rxBuffer = Buffer.concat([rxBuffer, chunk]);
-    const { packets, remaining } = decodeMqttPackets(rxBuffer);
-    rxBuffer = Buffer.from(remaining);
+  function connect() {
+    if (stopped) return;
 
-    for (const pkt of packets) {
-      if (pkt.type === 2) {
-        // CONNACK
-        console.log(`MQTT CONNACK received — subscribing to "${topic}"`);
-        client.write(buildSubscribePacket(1, topic));
-      } else if (pkt.type === 3) {
-        // PUBLISH
-        const msg = parsePublishBody(pkt.flags, pkt.body);
-        if (!msg) continue;
-        if (msg.packetId !== undefined) {
-          client.write(buildPubackPacket(msg.packetId));
-        }
-        console.log(`[MQTT ${msg.topic}] forwarding batch`);
-        void forwardToIngest(ingestUrl, apiKey, msg.payload);
+    const client = net.createConnection({ host, port }, () => {
+      console.log(`Connected to MQTT broker ${host}:${port}, sending CONNECT...`);
+      client.write(
+        buildConnectPacket(
+          `mine-dashboard-${process.pid}`,
+          username,
+          password,
+          keepaliveSec
+        )
+      );
+    });
+    activeSocket = client;
+
+    let rxBuffer = Buffer.alloc(0);
+    let awaitingPingResp = false;
+
+    const pingIntervalMs = Math.max(2000, Math.floor((keepaliveSec * 1000) * 0.65));
+    const pingTimer = setInterval(() => {
+      if (client.destroyed) return;
+      if (awaitingPingResp) {
+        console.warn("MQTT keepalive timeout (no PINGRESP) — resetting socket.");
+        client.destroy();
+        return;
       }
-    }
-  });
+      awaitingPingResp = true;
+      client.write(Buffer.from([0xc0, 0x00])); // PINGREQ
+    }, pingIntervalMs);
 
-  client.on("error", (err) => {
-    clearInterval(pingTimer);
-    console.error(`MQTT broker connection error (${host}:${port}):`, err.message);
-    console.error("Start Mosquitto locally (sudo systemctl start mosquitto) or set MQTT_HOST.");
-    process.exit(1);
-  });
+    client.on("data", (chunk) => {
+      rxBuffer = Buffer.concat([rxBuffer, chunk]);
+      const { packets, remaining } = decodeMqttPackets(rxBuffer);
+      rxBuffer = Buffer.from(remaining);
 
-  client.on("close", () => {
-    clearInterval(pingTimer);
-    console.log("MQTT connection closed.");
-  });
+      for (const pkt of packets) {
+        if (pkt.type === 2) {
+          // CONNACK
+          const returnCode = pkt.body[1] ?? 0;
+          if (returnCode !== 0) {
+            console.error(`MQTT CONNACK refused (code ${returnCode}).`);
+            client.destroy();
+            return;
+          }
+          backoffMs = 1000;
+          console.log(
+            `MQTT CONNACK OK — subscribing to "${telemetryTopic}" & "${statusTopic}"`
+          );
+          client.write(buildSubscribePacket(1, [telemetryTopic, statusTopic]));
+        } else if (pkt.type === 13) {
+          // PINGRESP
+          awaitingPingResp = false;
+        } else if (pkt.type === 3) {
+          // PUBLISH
+          const msg = parsePublishBody(pkt.flags, pkt.body);
+          if (!msg) continue;
+          if (msg.packetId !== undefined) {
+            client.write(buildPubackPacket(msg.packetId));
+          }
+
+          const statusDeviceId = extractStatusDeviceId(msg.topic);
+          if (statusDeviceId) {
+            const state = msg.payload.trim().toLowerCase();
+            if (state === "offline" || state === "online") {
+              console.log(`[MQTT LWT ${msg.topic}] ${statusDeviceId} -> ${state}`);
+              void postJson(
+                statusUrl,
+                resolvedApiKey,
+                JSON.stringify({
+                  device_id: statusDeviceId,
+                  status: state,
+                  reason: state === "offline" ? "MQTT LWT disconnect" : "MQTT online",
+                })
+              );
+            }
+            continue;
+          }
+
+          console.log(`[MQTT ${msg.topic}] forwarding batch`);
+          void postJson(ingestUrl, resolvedApiKey, msg.payload);
+        }
+      }
+    });
+
+    client.on("error", (err) => {
+      console.error(`MQTT socket error (${host}:${port}):`, err.message);
+    });
+
+    client.on("close", () => {
+      clearInterval(pingTimer);
+      if (activeSocket === client) activeSocket = null;
+      if (!stopped) {
+        console.log("MQTT connection closed.");
+        scheduleReconnect();
+      }
+    });
+  }
+
+  connect();
+
+  return {
+    stop: () => {
+      stopped = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (activeSocket && !activeSocket.destroyed) {
+        activeSocket.end();
+        activeSocket.destroy();
+      }
+    },
+  };
 }
 
 if (require.main === module) {

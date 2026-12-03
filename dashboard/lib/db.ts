@@ -1,15 +1,18 @@
 import Database from "better-sqlite3";
 import path from "path";
 import fs from "fs";
-import type {
-  AuditEvent,
-  AuditEventType,
-  DeviceStatus,
-  DeviceTelemetry,
-  PowerMode,
-  SensorReading,
-  SensorType,
-  ThresholdConfig,
+import {
+  getDefaultThresholds,
+  getSensorMeta,
+  normalizeThresholds,
+  type AuditEvent,
+  type AuditEventType,
+  type DeviceStatus,
+  type DeviceTelemetry,
+  type PowerMode,
+  type SensorReading,
+  type SensorType,
+  type ThresholdConfig,
 } from "@/types/sensor";
 
 const DB_PATH = process.env.DATABASE_PATH ?? "./data/readings.db";
@@ -50,7 +53,8 @@ db.exec(`
     last_rtt_ms   REAL,
     ingest_ms     REAL,
     sample_age_ms REAL,
-    last_seen     TEXT NOT NULL
+    last_seen     TEXT NOT NULL,
+    link_state    TEXT
   );
 
   CREATE TABLE IF NOT EXISTS events (
@@ -83,44 +87,79 @@ if (!existingCols.has("raw_value")) {
 if (!existingCols.has("sample_age_ms")) {
   db.exec("ALTER TABLE readings ADD COLUMN sample_age_ms REAL");
 }
+const existingDeviceCols = new Set(
+  (db.prepare("PRAGMA table_info(devices)").all() as Array<{ name: string }>).map(
+    (c) => c.name
+  )
+);
+if (!existingDeviceCols.has("link_state")) {
+  db.exec("ALTER TABLE devices ADD COLUMN link_state TEXT");
+}
 
-const DEFAULT_THRESHOLDS: ThresholdConfig = {
-  temperatureMax: Number(process.env.TEMP_ALARM_C ?? 45),
-  humidityMax: Number(process.env.HUMIDITY_ALARM_PCT ?? 85),
-  waterLevelMax: Number(process.env.WATER_ALARM_PCT ?? 40),
-  vibrationAlarm: true,
-};
+function getEnvBaseThresholds(): ThresholdConfig {
+  const base = getDefaultThresholds();
+  if (process.env.TEMP_ALARM_C !== undefined) {
+    const val = Number(process.env.TEMP_ALARM_C);
+    if (Number.isFinite(val) && base.temperature) {
+      base.temperature = { ...base.temperature, value: val };
+    }
+  }
+  if (process.env.HUMIDITY_ALARM_PCT !== undefined) {
+    const val = Number(process.env.HUMIDITY_ALARM_PCT);
+    if (Number.isFinite(val) && base.humidity) {
+      base.humidity = { ...base.humidity, value: val };
+    }
+  }
+  if (process.env.WATER_ALARM_PCT !== undefined) {
+    const val = Number(process.env.WATER_ALARM_PCT);
+    if (Number.isFinite(val) && base.water_level) {
+      base.water_level = { ...base.water_level, value: val };
+    }
+  }
+  return base;
+}
 
 export function getThresholds(): ThresholdConfig {
+  const envBase = getEnvBaseThresholds();
   const row = db
     .prepare("SELECT value FROM settings WHERE key = 'thresholds'")
     .get() as { value: string } | undefined;
-  if (!row) return DEFAULT_THRESHOLDS;
+  if (!row) return envBase;
   try {
-    return { ...DEFAULT_THRESHOLDS, ...JSON.parse(row.value) };
+    const parsed = JSON.parse(row.value);
+    return { ...envBase, ...normalizeThresholds(parsed) };
   } catch {
-    return DEFAULT_THRESHOLDS;
+    return envBase;
   }
 }
 
-export function updateThresholds(next: ThresholdConfig): ThresholdConfig {
-  const merged: ThresholdConfig = {
-    temperatureMax: Number(next.temperatureMax),
-    humidityMax: Number(next.humidityMax),
-    waterLevelMax: Number(next.waterLevelMax),
-    vibrationAlarm: Boolean(next.vibrationAlarm),
-  };
+export function updateThresholds(next: unknown): ThresholdConfig {
+  const current = getThresholds();
+  const incoming = normalizeThresholds(next);
+  const merged: ThresholdConfig = { ...current, ...incoming };
+
   db.prepare(
     `INSERT INTO settings (key, value) VALUES ('thresholds', ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`
   ).run(JSON.stringify(merged));
+
+  const activeSummary = Object.entries(merged)
+    .filter(([, r]) => r.enabled)
+    .slice(0, 6)
+    .map(([key, r]) => {
+      const opSymbol = r.op === "lte" ? "≤" : r.op === "eq" ? "=" : "≥";
+      return `${key} ${opSymbol} ${r.value}`;
+    })
+    .join(", ");
 
   insertEvent({
     deviceId: "system",
     sensorType: null,
     eventType: "threshold_updated",
     severity: "info",
-    message: `Thresholds updated: Temp ≥ ${merged.temperatureMax}°C, Humidity ≥ ${merged.humidityMax}%, Water ≥ ${merged.waterLevelMax}%, Vib alarm ${merged.vibrationAlarm ? "ON" : "OFF"}`,
+    message: activeSummary
+      ? `Thresholds updated (${activeSummary})`
+      : "Thresholds updated (all alarms disabled)",
   });
 
   return merged;
@@ -131,15 +170,15 @@ export function evaluateAlarm(
   value: number,
   thresholds: ThresholdConfig
 ): boolean {
-  switch (sensorType) {
-    case "temperature":
-      return value >= thresholds.temperatureMax;
-    case "humidity":
-      return value >= thresholds.humidityMax;
-    case "water_level":
-      return value >= thresholds.waterLevelMax;
-    case "vibration":
-      return thresholds.vibrationAlarm && value >= 1;
+  const rule = thresholds[sensorType];
+  if (!rule || !rule.enabled) return false;
+  switch (rule.op) {
+    case "gte":
+      return value >= rule.value;
+    case "lte":
+      return value <= rule.value;
+    case "eq":
+      return value === rule.value;
   }
 }
 
@@ -149,6 +188,7 @@ export interface BatchIngestItem {
   rawValue?: number | null;
   unit: string;
   alarm?: boolean;
+  recordedAt?: string;
 }
 
 export interface BatchIngestInput {
@@ -161,6 +201,7 @@ export interface BatchIngestInput {
   uptimeS?: number | null;
   lastRttMs?: number | null;
   sampleAgeMs?: number | null;
+  recordedAt?: string;
   items: BatchIngestItem[];
 }
 
@@ -179,11 +220,11 @@ const prevReadingStmt = db.prepare(`
 const upsertDeviceStmt = db.prepare(`
   INSERT INTO devices (
     device_id, label, rssi_dbm, battery_v, battery_pct, power_mode,
-    uptime_s, last_rtt_ms, ingest_ms, sample_age_ms, last_seen
+    uptime_s, last_rtt_ms, ingest_ms, sample_age_ms, last_seen, link_state
   )
   VALUES (
     @deviceId, @label, @rssiDbm, @batteryV, @batteryPct, @powerMode,
-    @uptimeS, @lastRttMs, @ingestMs, @sampleAgeMs, @lastSeen
+    @uptimeS, @lastRttMs, @ingestMs, @sampleAgeMs, @lastSeen, 'online'
   )
   ON CONFLICT(device_id) DO UPDATE SET
     label         = COALESCE(excluded.label, devices.label),
@@ -195,7 +236,8 @@ const upsertDeviceStmt = db.prepare(`
     last_rtt_ms   = COALESCE(excluded.last_rtt_ms, devices.last_rtt_ms),
     ingest_ms     = excluded.ingest_ms,
     sample_age_ms = COALESCE(excluded.sample_age_ms, devices.sample_age_ms),
-    last_seen     = excluded.last_seen
+    last_seen     = excluded.last_seen,
+    link_state    = 'online'
 `);
 
 const insertEventStmt = db.prepare(`
@@ -231,6 +273,26 @@ export function insertEvent(input: {
   };
 }
 
+/**
+ * Accepts an optional edge timestamp (from NTP-synced firmware) if it parses to
+ * a plausible modern date not ahead of server time by > 60s; otherwise uses
+ * server ingest time.
+ */
+function resolveReadingTimestamp(
+  candidate: string | undefined,
+  serverIso: string,
+  serverNowMs: number
+): string {
+  if (!candidate) return serverIso;
+  const parsedMs = Date.parse(candidate);
+  const minValidMs = Date.UTC(2024, 0, 1);
+  if (!Number.isFinite(parsedMs)) return serverIso;
+  if (parsedMs < minValidMs || parsedMs > serverNowMs + 60_000) {
+    return serverIso;
+  }
+  return new Date(parsedMs).toISOString();
+}
+
 export function ingestBatch(input: BatchIngestInput): {
   readings: SensorReading[];
   device: DeviceTelemetry;
@@ -238,14 +300,15 @@ export function ingestBatch(input: BatchIngestInput): {
   ingestMs: number;
 } {
   const startNs = process.hrtime.bigint();
-  const timestamp = new Date().toISOString();
+  const serverNowMs = Date.now();
+  const timestamp = new Date(serverNowMs).toISOString();
   const thresholds = getThresholds();
 
   const runTx = db.transaction(() => {
     const existingDevice = db
-      .prepare("SELECT device_id, last_seen, power_mode FROM devices WHERE device_id = ?")
+      .prepare("SELECT device_id, last_seen, power_mode, link_state FROM devices WHERE device_id = ?")
       .get(input.deviceId) as
-      | { device_id: string; last_seen: string; power_mode: PowerMode }
+      | { device_id: string; last_seen: string; power_mode: PowerMode; link_state: string | null }
       | undefined;
 
     const createdEvents: AuditEvent[] = [];
@@ -261,10 +324,10 @@ export function ingestBatch(input: BatchIngestInput): {
         })
       );
     } else {
-      const elapsedMs = Date.now() - Date.parse(existingDevice.last_seen);
+      const elapsedMs = serverNowMs - Date.parse(existingDevice.last_seen);
       const offlineCutoffMs =
         existingDevice.power_mode === "deep_sleep" ? 300_000 : 60_000;
-      if (elapsedMs > offlineCutoffMs) {
+      if (existingDevice.link_state === "offline" || elapsedMs > offlineCutoffMs) {
         createdEvents.push(
           insertEvent({
             deviceId: input.deviceId,
@@ -288,6 +351,11 @@ export function ingestBatch(input: BatchIngestInput): {
 
       const computedAlarm = evaluateAlarm(item.sensorType, item.value, thresholds);
       const finalAlarm = item.alarm === true || computedAlarm;
+      const readingTs = resolveReadingTimestamp(
+        item.recordedAt ?? input.recordedAt,
+        timestamp,
+        serverNowMs
+      );
 
       const result = insertReadingStmt.run({
         deviceId: input.deviceId,
@@ -297,7 +365,7 @@ export function ingestBatch(input: BatchIngestInput): {
         unit: item.unit,
         alarm: finalAlarm ? 1 : 0,
         sampleAgeMs: input.sampleAgeMs ?? null,
-        timestamp,
+        timestamp: readingTs,
       });
 
       const reading: SensorReading = {
@@ -309,7 +377,7 @@ export function ingestBatch(input: BatchIngestInput): {
         unit: item.unit,
         alarm: finalAlarm,
         sampleAgeMs: input.sampleAgeMs ?? null,
-        timestamp,
+        timestamp: readingTs,
       };
       createdReadings.push(reading);
 
@@ -371,8 +439,20 @@ export function ingestBatch(input: BatchIngestInput): {
 }
 
 function formatValue(type: SensorType, value: number, unit: string): string {
-  if (type === "vibration") return value >= 1 ? "DETECTED" : "Stable";
-  return `${value.toFixed(1)} ${unit}`;
+  const meta = getSensorMeta(type, unit);
+  if (meta.kind === "boolean") return value >= 1 ? "DETECTED" : "Stable";
+  return `${value.toFixed(1)} ${unit}`.trim();
+}
+
+export function getSensorTypes(deviceId?: string): SensorType[] {
+  const rows = deviceId
+    ? (db
+        .prepare("SELECT DISTINCT sensor_type FROM readings WHERE device_id = ? ORDER BY sensor_type")
+        .all(deviceId) as Array<{ sensor_type: string }>)
+    : (db
+        .prepare("SELECT DISTINCT sensor_type FROM readings ORDER BY sensor_type")
+        .all() as Array<{ sensor_type: string }>);
+  return rows.map((r) => r.sensor_type);
 }
 
 export function getLatestReadings(deviceId?: string): SensorReading[] {
@@ -433,6 +513,18 @@ export function getHistory(
   return rows.map(rowToReading).reverse();
 }
 
+export function getAllHistories(
+  limit = 60,
+  deviceId?: string
+): Record<string, SensorReading[]> {
+  const sensorTypes = getSensorTypes(deviceId);
+  const histories: Record<string, SensorReading[]> = {};
+  for (const sensorType of sensorTypes) {
+    histories[sensorType] = getHistory(sensorType, limit, deviceId);
+  }
+  return histories;
+}
+
 export function getRecentReadings(limit = 50, deviceId?: string): SensorReading[] {
   const safeLimit = Math.min(Math.max(1, limit), 500);
   const rows = deviceId
@@ -468,7 +560,66 @@ export function getEvents(limit = 50, deviceId?: string): AuditEvent[] {
   return rows.map(rowToEvent);
 }
 
-function computeStatus(lastSeenIso: string, powerMode: PowerMode): DeviceStatus {
+export function markDeviceLinkState(
+  deviceId: string,
+  linkState: "online" | "offline",
+  reason?: string
+): { device: DeviceTelemetry | null; event: AuditEvent | null } {
+  const existing = db
+    .prepare("SELECT * FROM devices WHERE device_id = ?")
+    .get(deviceId) as any | undefined;
+  if (!existing) {
+    return { device: null, event: null };
+  }
+
+  const prevLinkState = existing.link_state as string | null;
+  const nowIso = new Date().toISOString();
+
+  if (linkState === "online") {
+    db.prepare(
+      "UPDATE devices SET link_state = 'online', last_seen = ? WHERE device_id = ?"
+    ).run(nowIso, deviceId);
+  } else {
+    db.prepare("UPDATE devices SET link_state = 'offline' WHERE device_id = ?").run(
+      deviceId
+    );
+  }
+
+  let event: AuditEvent | null = null;
+  if (linkState === "offline" && prevLinkState !== "offline") {
+    event = insertEvent({
+      deviceId,
+      sensorType: null,
+      eventType: "device_offline",
+      severity: "warn",
+      message: reason
+        ? `Node ${deviceId} offline (${reason}).`
+        : `Node ${deviceId} went offline.`,
+      timestamp: nowIso,
+    });
+  } else if (linkState === "online" && prevLinkState === "offline") {
+    event = insertEvent({
+      deviceId,
+      sensorType: null,
+      eventType: "device_online",
+      severity: "info",
+      message: `Node ${deviceId} online.`,
+      timestamp: nowIso,
+    });
+  }
+
+  const updated = db
+    .prepare("SELECT * FROM devices WHERE device_id = ?")
+    .get(deviceId);
+  return { device: updated ? rowToDevice(updated) : null, event };
+}
+
+function computeStatus(
+  lastSeenIso: string,
+  powerMode: PowerMode,
+  linkState?: string | null
+): DeviceStatus {
+  if (linkState === "offline") return "offline";
   const ageMs = Date.now() - Date.parse(lastSeenIso);
   if (powerMode === "deep_sleep") {
     if (ageMs <= 120_000) return "online";
@@ -496,6 +647,10 @@ function rowToReading(row: any): SensorReading {
 
 function rowToDevice(row: any): DeviceTelemetry {
   const powerMode = (row.power_mode ?? "mains") as PowerMode;
+  const linkState =
+    row.link_state === "online" || row.link_state === "offline"
+      ? (row.link_state as "online" | "offline")
+      : null;
   return {
     deviceId: row.device_id,
     label: row.label ?? null,
@@ -508,7 +663,8 @@ function rowToDevice(row: any): DeviceTelemetry {
     ingestMs: row.ingest_ms ?? null,
     sampleAgeMs: row.sample_age_ms ?? null,
     lastSeen: row.last_seen,
-    status: computeStatus(row.last_seen, powerMode),
+    linkState,
+    status: computeStatus(row.last_seen, powerMode, linkState),
   };
 }
 

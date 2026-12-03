@@ -11,8 +11,12 @@ import {
   CartesianGrid,
   ReferenceLine,
 } from "recharts";
-import type { SensorReading, SensorType, ThresholdConfig } from "@/types/sensor";
-import { SENSOR_META } from "@/types/sensor";
+import {
+  getSensorMeta,
+  type SensorReading,
+  type SensorType,
+  type ThresholdConfig,
+} from "@/types/sensor";
 
 interface ReadingChartProps {
   sensorType: SensorType;
@@ -20,23 +24,13 @@ interface ReadingChartProps {
   thresholds: ThresholdConfig;
 }
 
-function getThresholdValue(type: SensorType, t: ThresholdConfig): number | null {
-  switch (type) {
-    case "temperature":
-      return t.temperatureMax;
-    case "humidity":
-      return t.humidityMax;
-    case "water_level":
-      return t.waterLevelMax;
-    case "vibration":
-      return null;
-  }
-}
-
 export function ReadingChart({ sensorType, history, thresholds }: ReadingChartProps) {
   const [smoothed, setSmoothed] = useState(false);
-  const meta = SENSOR_META[sensorType];
-  const limit = getThresholdValue(sensorType, thresholds);
+  const meta = getSensorMeta(sensorType, history[0]?.unit);
+  const rule = thresholds[sensorType];
+  const limit =
+    rule?.enabled && meta.kind === "numeric" ? rule.value : null;
+  const opSymbol = rule?.op === "lte" ? "≤" : "≥";
 
   if (history.length === 0) {
     return (
@@ -49,7 +43,7 @@ export function ReadingChart({ sensorType, history, thresholds }: ReadingChartPr
 
   const data = history.map((r, idx) => {
     let val = r.value;
-    if (smoothed && sensorType !== "vibration") {
+    if (smoothed && meta.kind === "numeric") {
       const start = Math.max(0, idx - 4);
       const slice = history.slice(start, idx + 1);
       val = Number(
@@ -68,9 +62,11 @@ export function ReadingChart({ sensorType, history, thresholds }: ReadingChartPr
         <h4 className="text-sm font-medium text-slate-300">{meta.label} — history</h4>
         <div className="flex items-center gap-2">
           {limit !== null && (
-            <span className="text-[11px] text-status-alarm/80">Limit: {limit}</span>
+            <span className="text-[11px] text-status-alarm/80">
+              Limit: {opSymbol} {limit}
+            </span>
           )}
-          {sensorType !== "vibration" && (
+          {meta.kind === "numeric" && (
             <button
               type="button"
               onClick={() => setSmoothed((s) => !s)}
@@ -102,7 +98,7 @@ export function ReadingChart({ sensorType, history, thresholds }: ReadingChartPr
             <ReferenceLine y={limit} stroke="#e5484d" strokeDasharray="4 4" />
           )}
           <Line
-            type={sensorType === "vibration" ? "stepAfter" : "monotone"}
+            type={meta.kind === "boolean" ? "stepAfter" : "monotone"}
             dataKey="value"
             stroke="#3ecf8e"
             dot={false}

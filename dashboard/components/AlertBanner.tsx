@@ -1,7 +1,11 @@
 "use client";
 
-import type { DeviceTelemetry, SensorReading, ThresholdConfig } from "@/types/sensor";
-import { SENSOR_META } from "@/types/sensor";
+import {
+  getSensorMeta,
+  type DeviceTelemetry,
+  type SensorReading,
+  type ThresholdConfig,
+} from "@/types/sensor";
 
 interface AlertBannerProps {
   activeAlarms: SensorReading[];
@@ -44,20 +48,19 @@ export function AlertBanner({
               <p className="text-xs text-slate-200">
                 {activeAlarms
                   .map((r) => {
-                    const label = SENSOR_META[r.sensorType].label;
+                    const meta = getSensorMeta(r.sensorType, r.unit);
                     const val =
-                      r.sensorType === "vibration"
-                        ? "Vibration Detected"
+                      meta.kind === "boolean"
+                        ? "Detected"
                         : `${r.value.toFixed(1)} ${r.unit}`;
+                    const rule = thresholds[r.sensorType];
                     const limit =
-                      r.sensorType === "temperature"
-                        ? `≥ ${thresholds.temperatureMax} C`
-                        : r.sensorType === "humidity"
-                        ? `≥ ${thresholds.humidityMax} %`
-                        : r.sensorType === "water_level"
-                        ? `≥ ${thresholds.waterLevelMax} %`
-                        : "Event";
-                    return `${r.deviceId} · ${label}: ${val} (limit ${limit})`;
+                      meta.kind === "boolean"
+                        ? "Event"
+                        : rule?.enabled
+                        ? `${rule.op === "lte" ? "≤" : "≥"} ${rule.value} ${r.unit}`
+                        : "Edge alarm";
+                    return `${r.deviceId} · ${meta.label}: ${val} (limit ${limit})`;
                   })
                   .join("  |  ")}
               </p>

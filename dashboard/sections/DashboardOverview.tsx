@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useMemo } from "react";
 import {
-  SENSOR_TYPES,
+  CORE_SENSOR_TYPES,
+  getDefaultThresholds,
   type AuditEvent,
   type DeviceTelemetry,
   type SensorReading,
@@ -17,12 +18,7 @@ import { AlertBanner } from "@/components/AlertBanner";
 import { FleetPanel } from "@/components/FleetPanel";
 import { OperationsPanel } from "@/components/OperationsPanel";
 
-const DEFAULT_THRESHOLDS: ThresholdConfig = {
-  temperatureMax: 45,
-  humidityMax: 85,
-  waterLevelMax: 40,
-  vibrationAlarm: true,
-};
+const DEFAULT_THRESHOLDS = getDefaultThresholds();
 
 export function DashboardOverview() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -30,12 +26,7 @@ export function DashboardOverview() {
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [thresholds, setThresholds] = useState<ThresholdConfig>(DEFAULT_THRESHOLDS);
   const [latest, setLatest] = useState<Partial<Record<SensorType, SensorReading>>>({});
-  const [history, setHistory] = useState<Record<SensorType, SensorReading[]>>({
-    temperature: [],
-    humidity: [],
-    water_level: [],
-    vibration: [],
-  });
+  const [history, setHistory] = useState<Record<SensorType, SensorReading[]>>({});
   const [recentReadings, setRecentReadings] = useState<SensorReading[]>([]);
   const [streamState, setStreamState] = useState<StreamState>("connecting");
   const [acknowledging, setAcknowledging] = useState(false);
@@ -43,22 +34,13 @@ export function DashboardOverview() {
 
   const loadData = useCallback(async (deviceFilter: string | null) => {
     const query = deviceFilter ? `?deviceId=${encodeURIComponent(deviceFilter)}` : "";
+    const ampFilter = deviceFilter ? `&deviceId=${encodeURIComponent(deviceFilter)}` : "";
 
-    const [latestRes, fleetRes, recentRes, ...histResponses] = await Promise.all([
+    const [latestRes, fleetRes, recentRes, histRes] = await Promise.all([
       fetch(`/api/readings${query}`),
       fetch(`/api/devices${query}`),
-      fetch(
-        `/api/readings?recent=50&limit=50${
-          deviceFilter ? `&deviceId=${encodeURIComponent(deviceFilter)}` : ""
-        }`
-      ),
-      ...SENSOR_TYPES.map((type) =>
-        fetch(
-          `/api/readings?sensor=${type}${
-            deviceFilter ? `&deviceId=${encodeURIComponent(deviceFilter)}` : ""
-          }`
-        )
-      ),
+      fetch(`/api/readings?recent=50&limit=50${ampFilter}`),
+      fetch(`/api/readings?allHistory=1&limit=60${ampFilter}`),
     ]);
 
     if (latestRes.ok) {
@@ -80,22 +62,10 @@ export function DashboardOverview() {
       setRecentReadings(recent ?? []);
     }
 
-    const nextHist: Record<SensorType, SensorReading[]> = {
-      temperature: [],
-      humidity: [],
-      water_level: [],
-      vibration: [],
-    };
-    await Promise.all(
-      SENSOR_TYPES.map(async (type, idx) => {
-        const res = histResponses[idx];
-        if (res?.ok) {
-          const { history: h } = await res.json();
-          nextHist[type] = h ?? [];
-        }
-      })
-    );
-    setHistory(nextHist);
+    if (histRes.ok) {
+      const { histories } = await histRes.json();
+      setHistory(histories ?? {});
+    }
   }, []);
 
   useEffect(() => {
@@ -154,7 +124,7 @@ export function DashboardOverview() {
           setHistory((prev) => {
             const copy = { ...prev };
             for (const r of packet.readings) {
-              const existing = copy[r.sensorType];
+              const existing = copy[r.sensorType] ?? [];
               if (!existing.some((item) => item.id === r.id)) {
                 copy[r.sensorType] = [...existing, r].slice(-60);
               }
@@ -203,11 +173,32 @@ export function DashboardOverview() {
     }
   }
 
+  const visibleSensorTypes = useMemo(() => {
+    const seen = new Set<string>([
+      ...Object.keys(latest),
+      ...Object.keys(history).filter((k) => (history[k]?.length ?? 0) > 0),
+    ]);
+
+    if (selectedDeviceId !== null && seen.size > 0) {
+      const ordered = CORE_SENSOR_TYPES.filter((t) => seen.has(t));
+      const extras = Array.from(seen)
+        .filter((t) => !CORE_SENSOR_TYPES.includes(t))
+        .sort();
+      return [...ordered, ...extras];
+    }
+
+    const extras = Array.from(seen)
+      .filter((t) => !CORE_SENSOR_TYPES.includes(t))
+      .sort();
+    return [...CORE_SENSOR_TYPES, ...extras];
+  }, [latest, history, selectedDeviceId]);
+
   const latestValues = Object.values(latest).filter(
     (r): r is SensorReading => Boolean(r)
   );
   const activeAlarms = latestValues.filter((r) => r.alarm);
   const offlineDevices = devices.filter((d) => {
+    if (d.linkState === "offline") return true;
     const ageMs = Math.max(0, nowMs - Date.parse(d.lastSeen));
     const cutoff = d.powerMode === "deep_sleep" ? 300_000 : 60_000;
     return ageMs > cutoff;
@@ -247,22 +238,23 @@ export function DashboardOverview() {
       />
 
       <section className="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {SENSOR_TYPES.map((type) => (
+        {visibleSensorTypes.map((type) => (
           <SensorCard
             key={type}
             sensorType={type}
             reading={latest[type]}
+            thresholdRule={thresholds[type]}
             nowMs={nowMs}
           />
         ))}
       </section>
 
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        {SENSOR_TYPES.map((type) => (
+        {visibleSensorTypes.map((type) => (
           <ReadingChart
             key={type}
             sensorType={type}
-            history={history[type]}
+            history={history[type] ?? []}
             thresholds={thresholds}
           />
         ))}
@@ -271,6 +263,8 @@ export function DashboardOverview() {
       <OperationsPanel
         events={events}
         recentReadings={recentReadings}
+        sensorTypes={visibleSensorTypes}
+        latestBySensor={latest}
         thresholds={thresholds}
         selectedDeviceId={selectedDeviceId}
         onSaveThresholds={handleSaveThresholds}

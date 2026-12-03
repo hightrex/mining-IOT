@@ -4,16 +4,20 @@ import { isValidApiKey } from "@/lib/auth";
 import { dispatchExternalAlerts } from "@/lib/alerts";
 import { ingestBatch } from "@/lib/db";
 import { readingBus } from "@/lib/eventBus";
+import { SENSOR_TYPE_REGEX } from "@/types/sensor";
 
-const sensorEnum = z.enum(["temperature", "humidity", "water_level", "vibration"]);
+const sensorTypeSchema = z
+  .string()
+  .regex(SENSOR_TYPE_REGEX, "sensor_type must be 2-32 lowercase alphanumeric/underscore chars");
 const powerModeEnum = z.enum(["usb", "mains", "battery", "deep_sleep"]);
 
 const readingItemSchema = z.object({
-  sensor_type: sensorEnum,
+  sensor_type: sensorTypeSchema,
   value: z.number().finite(),
   raw_value: z.number().finite().optional(),
   unit: z.string().min(1).max(16),
   alarm: z.boolean().optional(),
+  recorded_at: z.string().max(64).optional(),
 });
 
 // Accepts both legacy single-reading POSTs and low-latency batched payloads.
@@ -28,16 +32,18 @@ const ingestSchema = z.union([
     uptime_s: z.number().int().min(0).optional(),
     last_rtt_ms: z.number().finite().min(0).max(60000).optional(),
     sample_age_ms: z.number().finite().min(0).max(60000).optional(),
-    readings: z.array(readingItemSchema).min(1).max(16),
+    recorded_at: z.string().max(64).optional(),
+    readings: z.array(readingItemSchema).min(1).max(32),
   }),
   z.object({
     device_id: z.string().min(1).max(64),
     label: z.string().max(64).optional(),
-    sensor_type: sensorEnum,
+    sensor_type: sensorTypeSchema,
     value: z.number().finite(),
     raw_value: z.number().finite().optional(),
     unit: z.string().min(1).max(16),
     alarm: z.boolean().optional(),
+    recorded_at: z.string().max(64).optional(),
     rssi_dbm: z.number().int().min(-120).max(0).optional(),
     battery_v: z.number().finite().min(0).max(30).optional(),
     battery_pct: z.number().finite().min(0).max(100).optional(),
@@ -78,6 +84,7 @@ export async function POST(req: NextRequest) {
           rawValue: r.raw_value ?? null,
           unit: r.unit,
           alarm: r.alarm,
+          recordedAt: r.recorded_at,
         }))
       : [
           {
@@ -86,6 +93,7 @@ export async function POST(req: NextRequest) {
             rawValue: data.raw_value ?? null,
             unit: data.unit,
             alarm: data.alarm,
+            recordedAt: data.recorded_at,
           },
         ];
 
@@ -99,6 +107,7 @@ export async function POST(req: NextRequest) {
     uptimeS: data.uptime_s ?? null,
     lastRttMs: data.last_rtt_ms ?? null,
     sampleAgeMs: data.sample_age_ms ?? null,
+    recordedAt: data.recorded_at,
     items,
   });
 

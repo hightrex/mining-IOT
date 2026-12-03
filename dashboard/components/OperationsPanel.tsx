@@ -1,12 +1,21 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import type { AuditEvent, SensorReading, ThresholdConfig } from "@/types/sensor";
-import { SENSOR_META, SENSOR_TYPES } from "@/types/sensor";
+import {
+  getSensorMeta,
+  type AuditEvent,
+  type SensorReading,
+  type SensorThresholdRule,
+  type SensorType,
+  type ThresholdConfig,
+  type ThresholdOp,
+} from "@/types/sensor";
 
 interface OperationsPanelProps {
   events: AuditEvent[];
   recentReadings: SensorReading[];
+  sensorTypes: SensorType[];
+  latestBySensor: Partial<Record<SensorType, SensorReading>>;
   thresholds: ThresholdConfig;
   selectedDeviceId: string | null;
   onSaveThresholds: (next: ThresholdConfig) => Promise<void>;
@@ -20,21 +29,59 @@ const SEVERITY_CLASS: Record<AuditEvent["severity"], string> = {
   info: "bg-slate-700/40 text-slate-300",
 };
 
+function buildDraft(
+  thresholds: ThresholdConfig,
+  sensorTypes: SensorType[],
+  latestBySensor: Partial<Record<SensorType, SensorReading>>
+): ThresholdConfig {
+  const next: ThresholdConfig = { ...thresholds };
+  for (const type of sensorTypes) {
+    if (!next[type]) {
+      const meta = getSensorMeta(type, latestBySensor[type]?.unit);
+      next[type] = meta.defaultThreshold ?? {
+        enabled: false,
+        op: meta.kind === "boolean" ? "eq" : "gte",
+        value: meta.kind === "boolean" ? 1 : 0,
+      };
+    }
+  }
+  return next;
+}
+
 export function OperationsPanel({
   events,
   recentReadings,
+  sensorTypes,
+  latestBySensor,
   thresholds,
   selectedDeviceId,
   onSaveThresholds,
 }: OperationsPanelProps) {
   const [tab, setTab] = useState<TabKey>("events");
-  const [draft, setDraft] = useState<ThresholdConfig>(thresholds);
+  const [draft, setDraft] = useState<ThresholdConfig>(() =>
+    buildDraft(thresholds, sensorTypes, latestBySensor)
+  );
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    setDraft(thresholds);
-  }, [thresholds]);
+    setDraft(buildDraft(thresholds, sensorTypes, latestBySensor));
+  }, [thresholds, sensorTypes, latestBySensor]);
+
+  function updateRule(type: SensorType, patch: Partial<SensorThresholdRule>) {
+    setDraft((prev) => {
+      const meta = getSensorMeta(type, latestBySensor[type]?.unit);
+      const current: SensorThresholdRule = prev[type] ?? {
+        enabled: false,
+        op: meta.kind === "boolean" ? "eq" : "gte",
+        value: meta.kind === "boolean" ? 1 : 0,
+      };
+      return {
+        ...prev,
+        [type]: { ...current, ...patch },
+      };
+    });
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -142,36 +189,39 @@ export function OperationsPanel({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-panel-border/50 font-mono">
-                  {recentReadings.map((r) => (
-                    <tr key={r.id}>
-                      <td className="whitespace-nowrap py-1.5 pr-3 text-slate-400">
-                        {new Date(r.timestamp).toLocaleTimeString()}
-                      </td>
-                      <td className="whitespace-nowrap py-1.5 pr-3 text-slate-300">
-                        {r.deviceId}
-                      </td>
-                      <td className="py-1.5 pr-3 text-slate-300">{r.sensorType}</td>
-                      <td className="py-1.5 pr-3 text-slate-100">
-                        {r.sensorType === "vibration"
-                          ? r.value >= 1
-                            ? "DETECTED"
-                            : "Stable"
-                          : `${r.value.toFixed(1)} ${r.unit}`}
-                      </td>
-                      <td className="py-1.5 pr-3 text-slate-400">
-                        {r.rawValue ?? "—"}
-                      </td>
-                      <td className="py-1.5">
-                        <span
-                          className={
-                            r.alarm ? "text-status-alarm" : "text-status-ok"
-                          }
-                        >
-                          {r.alarm ? "ALARM" : "OK"}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                  {recentReadings.map((r) => {
+                    const meta = getSensorMeta(r.sensorType, r.unit);
+                    return (
+                      <tr key={r.id}>
+                        <td className="whitespace-nowrap py-1.5 pr-3 text-slate-400">
+                          {new Date(r.timestamp).toLocaleTimeString()}
+                        </td>
+                        <td className="whitespace-nowrap py-1.5 pr-3 text-slate-300">
+                          {r.deviceId}
+                        </td>
+                        <td className="py-1.5 pr-3 text-slate-300">{r.sensorType}</td>
+                        <td className="py-1.5 pr-3 text-slate-100">
+                          {meta.kind === "boolean"
+                            ? r.value >= 1
+                              ? "DETECTED"
+                              : "Stable"
+                            : `${r.value.toFixed(1)} ${r.unit}`}
+                        </td>
+                        <td className="py-1.5 pr-3 text-slate-400">
+                          {r.rawValue ?? "—"}
+                        </td>
+                        <td className="py-1.5">
+                          <span
+                            className={
+                              r.alarm ? "text-status-alarm" : "text-status-ok"
+                            }
+                          >
+                            {r.alarm ? "ALARM" : "OK"}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}
@@ -184,59 +234,76 @@ export function OperationsPanel({
               <h3 className="font-semibold text-slate-200">
                 Server-Side Alarm Thresholds
               </h3>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <label className="block">
-                  <span className="mb-1 block text-slate-400">Temp max (°C)</span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={draft.temperatureMax}
-                    onChange={(e) =>
-                      setDraft((d) => ({ ...d, temperatureMax: Number(e.target.value) }))
-                    }
-                    className="w-full rounded border border-panel-border bg-panel-bg px-2.5 py-1.5 font-mono text-slate-100"
-                  />
-                </label>
 
-                <label className="block">
-                  <span className="mb-1 block text-slate-400">Humidity max (%)</span>
-                  <input
-                    type="number"
-                    step="1"
-                    value={draft.humidityMax}
-                    onChange={(e) =>
-                      setDraft((d) => ({ ...d, humidityMax: Number(e.target.value) }))
-                    }
-                    className="w-full rounded border border-panel-border bg-panel-bg px-2.5 py-1.5 font-mono text-slate-100"
-                  />
-                </label>
+              <div className="space-y-2">
+                {sensorTypes.map((type) => {
+                  const meta = getSensorMeta(type, latestBySensor[type]?.unit);
+                  const rule = draft[type] ?? {
+                    enabled: false,
+                    op: meta.kind === "boolean" ? "eq" : "gte",
+                    value: meta.kind === "boolean" ? 1 : 0,
+                  };
+                  const displayUnit = latestBySensor[type]?.unit ?? meta.unit;
 
-                <label className="block">
-                  <span className="mb-1 block text-slate-400">Water level max (%)</span>
-                  <input
-                    type="number"
-                    step="1"
-                    value={draft.waterLevelMax}
-                    onChange={(e) =>
-                      setDraft((d) => ({ ...d, waterLevelMax: Number(e.target.value) }))
-                    }
-                    className="w-full rounded border border-panel-border bg-panel-bg px-2.5 py-1.5 font-mono text-slate-100"
-                  />
-                </label>
+                  return (
+                    <div
+                      key={type}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-panel-border/80 bg-panel-bg/60 px-3 py-2"
+                    >
+                      <label className="flex items-center gap-2 text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          onChange={(e) =>
+                            updateRule(type, { enabled: e.target.checked })
+                          }
+                        />
+                        <span className="font-medium">{meta.label}</span>
+                        <span className="font-mono text-[10px] text-slate-500">
+                          ({type})
+                        </span>
+                      </label>
+
+                      {meta.kind === "boolean" ? (
+                        <span className="font-mono text-[11px] text-slate-400">
+                          Alarm on active state
+                        </span>
+                      ) : (
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            aria-label={`${meta.label} comparison`}
+                            value={rule.op}
+                            onChange={(e) =>
+                              updateRule(type, { op: e.target.value as ThresholdOp })
+                            }
+                            className="rounded border border-panel-border bg-panel-surface px-1.5 py-1 font-mono text-slate-200"
+                          >
+                            <option value="gte">≥</option>
+                            <option value="lte">≤</option>
+                          </select>
+                          <input
+                            aria-label={`${meta.label} threshold value`}
+                            type="number"
+                            step={meta.step ?? 0.5}
+                            value={rule.value}
+                            onChange={(e) =>
+                              updateRule(type, { value: Number(e.target.value) })
+                            }
+                            className="w-20 rounded border border-panel-border bg-panel-surface px-2 py-1 font-mono text-slate-100"
+                          />
+                          {displayUnit && (
+                            <span className="w-8 font-mono text-slate-400">
+                              {displayUnit}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
-              <label className="flex items-center gap-2 text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={draft.vibrationAlarm}
-                  onChange={(e) =>
-                    setDraft((d) => ({ ...d, vibrationAlarm: e.target.checked }))
-                  }
-                />
-                Trigger alarm when vibration spike is detected
-              </label>
-
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 pt-1">
                 <button
                   type="submit"
                   disabled={saving}
@@ -253,14 +320,17 @@ export function OperationsPanel({
                 Sensor Calibration & Noise Filtering Notes
               </h3>
               <ul className="space-y-1.5 text-slate-400">
-                {SENSOR_TYPES.map((type) => (
-                  <li key={type}>
-                    <span className="font-medium text-slate-300">
-                      {SENSOR_META[type].label}:
-                    </span>{" "}
-                    {SENSOR_META[type].calibrationNote}
-                  </li>
-                ))}
+                {sensorTypes.map((type) => {
+                  const meta = getSensorMeta(type, latestBySensor[type]?.unit);
+                  return (
+                    <li key={type}>
+                      <span className="font-medium text-slate-300">
+                        {meta.label}:
+                      </span>{" "}
+                      {meta.calibrationNote}
+                    </li>
+                  );
+                })}
               </ul>
               <p className="pt-1 text-[11px] text-slate-500">
                 External alerts: set <code className="text-slate-300">ALERT_WEBHOOK_URL</code> or{" "}

@@ -1,9 +1,9 @@
 /**
  * serial-bridge.ts
  * ----------------
- * Reads live sensor output from a USB-connected ESP32 running
- * firmware/temphumidity_vibration_waterlevel.ino and forwards batched
- * telemetry to POST /api/ingest.
+ * Reads live sensor output from a USB-connected ESP32 (either JSON telemetry
+ * lines or Phase 1 bench text lines) and forwards batched telemetry to
+ * POST /api/ingest.
  *
  * Close Arduino IDE's Serial Monitor before running so /dev/ttyUSB* is free.
  *
@@ -14,7 +14,11 @@
 import { execFileSync } from "child_process";
 import fs from "fs";
 import path from "path";
-import type { IngestPayload, IngestReadingItem } from "../types/sensor";
+import {
+  isValidSensorType,
+  type IngestPayload,
+  type IngestReadingItem,
+} from "../types/sensor";
 
 function loadEnvLocal(): Record<string, string> {
   const envPath = path.resolve(process.cwd(), ".env.local");
@@ -46,6 +50,61 @@ function detectSerialPort(): string | null {
   return null;
 }
 
+function parseJsonSerialLine(
+  line: string,
+  defaultDeviceId: string,
+  lastRttMs?: number
+): IngestPayload | null {
+  if (!line.startsWith("{")) return null;
+  try {
+    const raw = JSON.parse(line) as Record<string, unknown>;
+    if (!Array.isArray(raw.readings) || raw.readings.length === 0) return null;
+
+    const readings: IngestReadingItem[] = [];
+    for (const entry of raw.readings) {
+      if (!entry || typeof entry !== "object") continue;
+      const item = entry as Record<string, unknown>;
+      if (
+        typeof item.sensor_type !== "string" ||
+        !isValidSensorType(item.sensor_type) ||
+        typeof item.value !== "number" ||
+        !Number.isFinite(item.value) ||
+        typeof item.unit !== "string" ||
+        !item.unit
+      ) {
+        continue;
+      }
+      readings.push({
+        sensor_type: item.sensor_type,
+        value: item.value,
+        raw_value: typeof item.raw_value === "number" ? item.raw_value : undefined,
+        unit: item.unit,
+        alarm: typeof item.alarm === "boolean" ? item.alarm : undefined,
+        recorded_at: typeof item.recorded_at === "string" ? item.recorded_at : undefined,
+      });
+    }
+
+    if (readings.length === 0) return null;
+
+    return {
+      device_id:
+        typeof raw.device_id === "string" && raw.device_id.trim()
+          ? raw.device_id.trim()
+          : defaultDeviceId,
+      label: typeof raw.label === "string" ? raw.label : undefined,
+      power_mode: "usb",
+      uptime_s: typeof raw.uptime_s === "number" ? raw.uptime_s : undefined,
+      sample_age_ms:
+        typeof raw.sample_age_ms === "number" ? raw.sample_age_ms : undefined,
+      recorded_at: typeof raw.recorded_at === "string" ? raw.recorded_at : undefined,
+      last_rtt_ms: lastRttMs,
+      readings,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function parseSerialLine(
   rawLine: string,
   deviceId = "esp32-mine-01",
@@ -54,11 +113,10 @@ export function parseSerialLine(
   const line = rawLine.trim();
   if (!line) return null;
 
-  const tempAlarmC = Number(process.env.TEMP_ALARM_C ?? 45);
-  const humidityAlarmPct = Number(process.env.HUMIDITY_ALARM_PCT ?? 85);
-  const waterAlarmPct = Number(process.env.WATER_ALARM_PCT ?? 40);
-  const waterWetRaw = Number(process.env.WATER_WET_RAW ?? 2800);
+  const jsonPayload = parseJsonSerialLine(line, deviceId, lastRttMs);
+  if (jsonPayload) return jsonPayload;
 
+  const waterWetRaw = Number(process.env.WATER_WET_RAW ?? 2800);
   const readings: IngestReadingItem[] = [];
 
   const dhtMatch = line.match(/T:(-?\d+(?:\.\d+)?)C\s+H:(\d+(?:\.\d+)?)%/);
@@ -70,7 +128,6 @@ export function parseSerialLine(
         sensor_type: "temperature",
         value: temperature,
         unit: "C",
-        alarm: temperature >= tempAlarmC,
       });
     }
     if (Number.isFinite(humidity)) {
@@ -78,7 +135,6 @@ export function parseSerialLine(
         sensor_type: "humidity",
         value: humidity,
         unit: "%",
-        alarm: humidity >= humidityAlarmPct,
       });
     }
   }
@@ -90,7 +146,6 @@ export function parseSerialLine(
       sensor_type: "vibration",
       value: detected ? 1 : 0,
       unit: "bool",
-      alarm: detected,
     });
   }
 
@@ -105,7 +160,6 @@ export function parseSerialLine(
         value: pct,
         raw_value: waterRaw,
         unit: "%",
-        alarm: pct >= waterAlarmPct,
       });
     }
   }

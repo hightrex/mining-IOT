@@ -2,8 +2,15 @@
 #include <HTTPClient.h>
 #include <WiFiClient.h>
 #include <ArduinoJson.h>   // install "ArduinoJson" by Benoit Blanchon
+#include <time.h>
+#include <esp_task_wdt.h>
+#include <esp_idf_version.h>
 #include "DHT.h"
 #include "secrets.h"
+
+#ifndef NODE_LABEL
+  #define NODE_LABEL ""
+#endif
 
 // ---------- Pins (same wiring as Phase 1) ----------
 #define DHTPIN 4
@@ -26,8 +33,10 @@
 #define WATER_DRY_RAW 0
 #define WATER_WET_RAW 2800
 #define POLL_INTERVAL_MS 5000
+#define WDT_TIMEOUT_S 20
 
-// ---------- Fallback alarm thresholds (server thresholds also apply) ----------
+// ---------- Server thresholds are authoritative by default ----------
+#define ENABLE_LOCAL_FALLBACK_ALARM 0
 #define TEMP_ALARM_C 45.0f
 #define HUMIDITY_ALARM_PCT 85.0f
 #define WATER_ALARM_PCT 40.0f
@@ -38,9 +47,34 @@ HTTPClient http;
 
 volatile bool vibrationLatched = false;
 float lastRttMs = -1.0f;
+bool ntpConfigured = false;
 
 void IRAM_ATTR onVibrationEdge() {
   vibrationLatched = true;
+}
+
+void initWatchdog() {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+  esp_task_wdt_config_t twdt_config = {
+    .timeout_ms = WDT_TIMEOUT_S * 1000,
+    .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
+    .trigger_panic = true,
+  };
+  esp_task_wdt_reconfigure(&twdt_config);
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_S, true);
+#endif
+  esp_task_wdt_add(NULL);
+}
+
+bool getIsoTimestamp(char* out, size_t len) {
+  time_t now = 0;
+  time(&now);
+  if (now < 1700000000UL) return false;
+  struct tm utcTm;
+  gmtime_r(&now, &utcTm);
+  strftime(out, len, "%Y-%m-%dT%H:%M:%SZ", &utcTm);
+  return true;
 }
 
 int readWaterMedian5() {
@@ -85,7 +119,13 @@ float batteryPercentFromVolts(float v) {
 }
 
 void connectWiFi() {
-  if (WiFi.status() == WL_CONNECTED) return;
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!ntpConfigured) {
+      configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+      ntpConfigured = true;
+    }
+    return;
+  }
 
   WiFi.mode(WIFI_STA);
   // Disable Wi-Fi modem sleep to eliminate 100-300 ms beacon wake latency
@@ -93,7 +133,8 @@ void connectWiFi() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    esp_task_wdt_reset();
     delay(500);
     Serial.print(".");
     attempts++;
@@ -102,6 +143,10 @@ void connectWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("\nWiFi connected (%s, RSSI %d dBm)\n",
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    if (!ntpConfigured) {
+      configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+      ntpConfigured = true;
+    }
   } else {
     Serial.println("\nWiFi failed - will retry in loop");
   }
@@ -123,11 +168,14 @@ void setup() {
   http.setReuse(true); // Keep TCP connection alive between batches
   http.setTimeout(3000);
 
+  initWatchdog();
   Serial.println("Connecting to WiFi...");
   connectWiFi();
 }
 
 void loop() {
+  esp_task_wdt_reset();
+
   if (WiFi.status() != WL_CONNECTED) {
     connectWiFi();
     delay(2000);
@@ -158,12 +206,19 @@ void loop() {
   unsigned long sampleAgeMs = millis() - sampleStartMs;
 
   // Build single batched JSON payload (1 TCP round-trip instead of 4)
-  StaticJsonDocument<640> doc;
+  StaticJsonDocument<768> doc;
   doc["device_id"]     = DEVICE_ID;
+  if (strlen(NODE_LABEL) > 0) {
+    doc["label"]       = NODE_LABEL;
+  }
   doc["rssi_dbm"]      = WiFi.RSSI();
   doc["power_mode"]    = ENABLE_DEEP_SLEEP ? "deep_sleep" : (BATTERY_PIN >= 0 ? "battery" : "mains");
   doc["uptime_s"]      = (unsigned long)(millis() / 1000UL);
   doc["sample_age_ms"] = sampleAgeMs;
+  char tsBuf[25];
+  if (getIsoTimestamp(tsBuf, sizeof(tsBuf))) {
+    doc["recorded_at"] = tsBuf;
+  }
   if (lastRttMs >= 0.0f) {
     doc["last_rtt_ms"] = roundf(lastRttMs * 10.0f) / 10.0f;
   }
@@ -178,27 +233,35 @@ void loop() {
     t["sensor_type"] = "temperature";
     t["value"]       = roundf(temperature * 10.0f) / 10.0f;
     t["unit"]        = "C";
+#if ENABLE_LOCAL_FALLBACK_ALARM
     t["alarm"]       = temperature >= TEMP_ALARM_C;
+#endif
 
     JsonObject h = readings.createNestedObject();
     h["sensor_type"] = "humidity";
     h["value"]       = roundf(humidity * 10.0f) / 10.0f;
     h["unit"]        = "%";
+#if ENABLE_LOCAL_FALLBACK_ALARM
     h["alarm"]       = humidity >= HUMIDITY_ALARM_PCT;
+#endif
   }
 
   JsonObject v = readings.createNestedObject();
   v["sensor_type"] = "vibration";
   v["value"]       = vibDetected ? 1 : 0;
   v["unit"]        = "bool";
+#if ENABLE_LOCAL_FALLBACK_ALARM
   v["alarm"]       = vibDetected;
+#endif
 
   JsonObject w = readings.createNestedObject();
   w["sensor_type"] = "water_level";
   w["value"]       = waterPct;
   w["raw_value"]   = waterRaw;
   w["unit"]        = "%";
+#if ENABLE_LOCAL_FALLBACK_ALARM
   w["alarm"]       = waterPct >= WATER_ALARM_PCT;
+#endif
 
   String json;
   serializeJson(doc, json);

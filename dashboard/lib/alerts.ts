@@ -8,8 +8,10 @@ const lastSentAt = new Map<string, number>();
  * alarm triggers. Safe no-op if credentials aren't configured in .env.local.
  */
 export async function dispatchExternalAlerts(events: AuditEvent[]): Promise<void> {
-  const alarmEvents = events.filter((e) => e.eventType === "alarm_triggered");
-  if (alarmEvents.length === 0) return;
+  const alertEvents = events.filter(
+    (e) => e.eventType === "alarm_triggered" || e.eventType === "device_offline"
+  );
+  if (alertEvents.length === 0) return;
 
   const webhookUrl = process.env.ALERT_WEBHOOK_URL?.trim();
   const tgToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
@@ -18,8 +20,8 @@ export async function dispatchExternalAlerts(events: AuditEvent[]): Promise<void
   if (!webhookUrl && (!tgToken || !tgChatId)) return;
 
   const now = Date.now();
-  const dueEvents = alarmEvents.filter((ev) => {
-    const key = `${ev.deviceId}:${ev.sensorType ?? "system"}`;
+  const dueEvents = alertEvents.filter((ev) => {
+    const key = `${ev.deviceId}:${ev.eventType}:${ev.sensorType ?? "system"}`;
     const prev = lastSentAt.get(key) ?? 0;
     if (now - prev < COOLDOWN_MS) return false;
     lastSentAt.set(key, now);
