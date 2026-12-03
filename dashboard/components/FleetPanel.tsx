@@ -1,25 +1,14 @@
 "use client";
 
 import type { DeviceStatus, DeviceTelemetry } from "@/types/sensor";
+import { getDeviceLiveStatus } from "@/lib/dashboardMetrics";
 
 interface FleetPanelProps {
   devices: DeviceTelemetry[];
   selectedDeviceId: string | null;
   onSelectDevice: (deviceId: string | null) => void;
+  alarmCountByDevice: Record<string, number>;
   nowMs: number;
-}
-
-function getLiveStatus(device: DeviceTelemetry, nowMs: number): DeviceStatus {
-  if (device.linkState === "offline") return "offline";
-  const ageMs = Math.max(0, nowMs - Date.parse(device.lastSeen));
-  if (device.powerMode === "deep_sleep") {
-    if (ageMs <= 120_000) return "online";
-    if (ageMs <= 300_000) return "stale";
-    return "offline";
-  }
-  if (ageMs <= 15_000) return "online";
-  if (ageMs <= 60_000) return "stale";
-  return "offline";
 }
 
 function formatAge(lastSeenIso: string, nowMs: number): string {
@@ -50,7 +39,7 @@ function rssiLabel(rssi: number | null): string {
 const STATUS_STYLE: Record<DeviceStatus, { pill: string; dot: string; text: string }> = {
   online: {
     pill: "bg-status-ok/15 text-status-ok",
-    dot: "bg-status-ok animate-pulse",
+    dot: "bg-status-ok motion-safe:animate-pulse",
     text: "ONLINE",
   },
   stale: {
@@ -69,6 +58,7 @@ export function FleetPanel({
   devices,
   selectedDeviceId,
   onSelectDevice,
+  alarmCountByDevice,
   nowMs,
 }: FleetPanelProps) {
   if (devices.length === 0) {
@@ -87,8 +77,10 @@ export function FleetPanel({
         </h2>
         {devices.length > 1 && (
           <button
+            type="button"
+            aria-pressed={selectedDeviceId === null}
             onClick={() => onSelectDevice(null)}
-            className={`rounded px-2.5 py-1 text-xs transition ${
+            className={`min-h-[26px] rounded px-2.5 py-1 text-xs transition ${
               selectedDeviceId === null
                 ? "bg-status-ok/20 text-status-ok"
                 : "text-slate-400 hover:text-slate-200"
@@ -101,37 +93,48 @@ export function FleetPanel({
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         {devices.map((d) => {
-          const liveStatus = getLiveStatus(d, nowMs);
+          const liveStatus = getDeviceLiveStatus(d, nowMs);
           const style = STATUS_STYLE[liveStatus];
           const isSelected = selectedDeviceId === d.deviceId;
+          const devAlarmCount = alarmCountByDevice[d.deviceId] ?? 0;
 
           return (
             <button
               key={d.deviceId}
               type="button"
+              aria-pressed={isSelected}
               onClick={() => onSelectDevice(isSelected ? null : d.deviceId)}
               className={`w-full rounded-lg border p-4 text-left transition ${
                 isSelected
                   ? "border-status-ok/60 bg-panel-surface ring-1 ring-status-ok/30"
+                  : devAlarmCount > 0
+                  ? "border-status-alarm/50 bg-panel-surface hover:border-status-alarm/70"
                   : "border-panel-border bg-panel-surface hover:border-slate-600"
               }`}
             >
-              <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-sm font-semibold text-slate-100">
                     {d.deviceId}
                   </span>
                   {d.label && <span className="text-xs text-slate-500">({d.label})</span>}
                 </div>
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${style.pill}`}
-                >
-                  <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
-                  {style.text}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  {devAlarmCount > 0 && (
+                    <span className="rounded-full bg-status-alarm/15 px-2 py-0.5 text-[11px] font-medium text-status-alarm tabular-nums">
+                      {devAlarmCount} {devAlarmCount === 1 ? "ALARM" : "ALARMS"}
+                    </span>
+                  )}
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${style.pill}`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+                    {style.text}
+                  </span>
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-slate-400 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-slate-400 tabular-nums sm:grid-cols-4">
                 <div>
                   <span className="block text-[10px] uppercase text-slate-500">Wi-Fi RTT</span>
                   <span className="font-mono text-slate-200">
@@ -156,7 +159,7 @@ export function FleetPanel({
                 </div>
               </div>
 
-              <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-panel-border/70 pt-2 text-[11px] text-slate-400">
+              <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-panel-border/70 pt-2 text-[11px] text-slate-400 tabular-nums">
                 <span>Signal: {rssiLabel(d.rssiDbm)}</span>
                 <span>
                   Power:{" "}

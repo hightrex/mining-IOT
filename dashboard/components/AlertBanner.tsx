@@ -81,7 +81,7 @@ export function AlertBanner({
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-alarm/60 bg-status-alarm/15 px-4 py-3 text-sm"
         >
           <div className="flex items-start gap-2.5">
-            <span className="mt-1.5 h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-status-alarm" />
+            <span className="mt-1.5 h-2.5 w-2.5 shrink-0 motion-safe:animate-pulse rounded-full bg-status-alarm" />
             <div>
               <p className="font-semibold text-status-alarm">
                 THRESHOLD ALARM ACTIVE ({unacknowledgedAlarms.length})
@@ -95,7 +95,7 @@ export function AlertBanner({
           <button
             onClick={onAcknowledge}
             disabled={acknowledging}
-            className="rounded border border-status-alarm/60 bg-panel-bg px-3 py-1 text-xs font-medium text-status-alarm transition hover:bg-status-alarm/20 disabled:opacity-50"
+            className="min-h-[28px] rounded border border-status-alarm/60 bg-panel-bg px-3 py-1.5 text-xs font-medium text-status-alarm transition hover:bg-status-alarm/20 disabled:opacity-50"
           >
             {acknowledging ? "Logging..." : "Acknowledge"}
           </button>

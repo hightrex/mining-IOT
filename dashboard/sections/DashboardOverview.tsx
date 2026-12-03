@@ -15,6 +15,7 @@ import {
   type StreamPacket,
   type ThresholdConfig,
 } from "@/types/sensor";
+import { getDeviceLiveStatus } from "@/lib/dashboardMetrics";
 import { SensorCard } from "@/components/SensorCard";
 import { ReadingChart } from "@/components/ReadingChart";
 import { StatusHeader, type StreamState } from "@/components/StatusHeader";
@@ -23,6 +24,7 @@ import { FleetPanel } from "@/components/FleetPanel";
 import { OperationsPanel } from "@/components/OperationsPanel";
 
 const DEFAULT_THRESHOLDS = getDefaultThresholds();
+const SOUND_PREF_KEY = "mine_alarm_sound";
 
 const HISTORY_WINDOWS: Array<{ key: HistoryWindow; label: string; ms?: number }> = [
   { key: "live", label: "Live (60 pts)" },
@@ -32,6 +34,40 @@ const HISTORY_WINDOWS: Array<{ key: HistoryWindow; label: string; ms?: number }>
   { key: "24h", label: "24h", ms: 24 * 60 * 60 * 1000 },
   { key: "7d", label: "7d", ms: 7 * 24 * 60 * 60 * 1000 },
 ];
+
+function getAudioContextCtor(): typeof AudioContext | null {
+  if (typeof window === "undefined") return null;
+  const win = window as Window & { webkitAudioContext?: typeof AudioContext };
+  return window.AudioContext ?? win.webkitAudioContext ?? null;
+}
+
+function playDualToneChime(ctx: AudioContext): void {
+  try {
+    if (ctx.state === "suspended") {
+      void ctx.resume();
+    }
+    const now = ctx.currentTime;
+    const tones: Array<{ freq: number; start: number; dur: number }> = [
+      { freq: 880, start: now, dur: 0.11 },
+      { freq: 660, start: now + 0.13, dur: 0.14 },
+    ];
+    for (const t of tones) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(t.freq, t.start);
+      gain.gain.setValueAtTime(0.001, t.start);
+      gain.gain.exponentialRampToValueAtTime(0.08, t.start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, t.start + t.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t.start);
+      osc.stop(t.start + t.dur + 0.01);
+    }
+  } catch {
+    // Ignore browser autoplay / audio failures gracefully.
+  }
+}
 
 export function DashboardOverview() {
   const router = useRouter();
@@ -48,8 +84,20 @@ export function DashboardOverview() {
   const [recentReadings, setRecentReadings] = useState<SensorReading[]>([]);
   const [streamState, setStreamState] = useState<StreamState>("connecting");
   const [acknowledging, setAcknowledging] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const activeLoadControllerRef = useRef<AbortController | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const seenUnackKeysRef = useRef<Set<string> | null>(null);
+  const hasHydratedAlarmsRef = useRef(false);
+
+  useEffect(() => {
+    try {
+      setSoundEnabled(window.localStorage.getItem(SOUND_PREF_KEY) === "1");
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
 
   const loadData = useCallback(
     async (deviceFilter: string | null, win: HistoryWindow, signal?: AbortSignal) => {
@@ -103,6 +151,8 @@ export function DashboardOverview() {
           const { histories } = await histRes.json();
           setHistory(histories ?? {});
         }
+
+        hasHydratedAlarmsRef.current = true;
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
           return;
@@ -334,6 +384,33 @@ export function DashboardOverview() {
     return byType;
   }, [latestValues]);
 
+  const { nodeCountBySensor, alarmNodeCountBySensor, alarmCountByDevice } = useMemo(() => {
+    const nodesPerSensor: Record<string, Set<string>> = {};
+    const alarmsPerSensor: Record<string, Set<string>> = {};
+    const perDeviceAlarms: Record<string, number> = {};
+
+    for (const r of latestValues) {
+      if (!nodesPerSensor[r.sensorType]) nodesPerSensor[r.sensorType] = new Set();
+      nodesPerSensor[r.sensorType]!.add(r.deviceId);
+      if (r.alarm) {
+        if (!alarmsPerSensor[r.sensorType]) alarmsPerSensor[r.sensorType] = new Set();
+        alarmsPerSensor[r.sensorType]!.add(r.deviceId);
+        perDeviceAlarms[r.deviceId] = (perDeviceAlarms[r.deviceId] ?? 0) + 1;
+      }
+    }
+
+    const nodeCounts: Record<string, number> = {};
+    const alarmNodeCounts: Record<string, number> = {};
+    for (const [k, s] of Object.entries(nodesPerSensor)) nodeCounts[k] = s.size;
+    for (const [k, s] of Object.entries(alarmsPerSensor)) alarmNodeCounts[k] = s.size;
+
+    return {
+      nodeCountBySensor: nodeCounts,
+      alarmNodeCountBySensor: alarmNodeCounts,
+      alarmCountByDevice: perDeviceAlarms,
+    };
+  }, [latestValues]);
+
   const visibleSensorTypes = useMemo(() => {
     const seen = new Set<string>([
       ...latestValues.map((r) => r.sensorType),
@@ -372,12 +449,83 @@ export function DashboardOverview() {
     return { unacknowledgedAlarms: unacked, acknowledgedAlarms: acked };
   }, [activeAlarms, acks, alarmStarts]);
 
-  const offlineDevices = devices.filter((d) => {
-    if (d.linkState === "offline") return true;
-    const ageMs = Math.max(0, nowMs - Date.parse(d.lastSeen));
-    const cutoff = d.powerMode === "deep_sleep" ? 300_000 : 60_000;
-    return ageMs > cutoff;
-  });
+  useEffect(() => {
+    const currentKeys = new Set(
+      unacknowledgedAlarms.map(
+        (r) => `${r.deviceId}:${r.sensorType}:${alarmStarts[`${r.deviceId}:${r.sensorType}`] ?? r.timestamp}`
+      )
+    );
+
+    if (!hasHydratedAlarmsRef.current) {
+      seenUnackKeysRef.current = currentKeys;
+      return;
+    }
+
+    if (seenUnackKeysRef.current === null) {
+      seenUnackKeysRef.current = currentKeys;
+      return;
+    }
+
+    const hasNewAlarm = Array.from(currentKeys).some(
+      (k) => !seenUnackKeysRef.current!.has(k)
+    );
+    seenUnackKeysRef.current = currentKeys;
+
+    if (hasNewAlarm && soundEnabled) {
+      const Ctor = getAudioContextCtor();
+      if (Ctor) {
+        if (!audioCtxRef.current) {
+          audioCtxRef.current = new Ctor();
+        }
+        playDualToneChime(audioCtxRef.current);
+      }
+    }
+  }, [unacknowledgedAlarms, alarmStarts, soundEnabled]);
+
+  function handleToggleSound() {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    try {
+      window.localStorage.setItem(SOUND_PREF_KEY, next ? "1" : "0");
+    } catch {
+      // Ignore storage access errors
+    }
+    if (next) {
+      const Ctor = getAudioContextCtor();
+      if (Ctor) {
+        if (!audioCtxRef.current) {
+          audioCtxRef.current = new Ctor();
+        }
+        if (audioCtxRef.current.state === "suspended") {
+          void audioCtxRef.current.resume();
+        }
+      }
+    }
+  }
+
+  const { onlineCount, staleCount, offlineCount, offlineDevices } = useMemo(() => {
+    let online = 0;
+    let stale = 0;
+    let offline = 0;
+    const offlineList: DeviceTelemetry[] = [];
+
+    for (const d of devices) {
+      const st = getDeviceLiveStatus(d, nowMs);
+      if (st === "online") online += 1;
+      else if (st === "stale") stale += 1;
+      else {
+        offline += 1;
+        offlineList.push(d);
+      }
+    }
+    return {
+      onlineCount: online,
+      staleCount: stale,
+      offlineCount: offline,
+      offlineDevices: offlineList,
+    };
+  }, [devices, nowMs]);
+
   const lowBatteryDevices = devices.filter(
     (d) => d.batteryPct !== null && d.batteryPct < 20
   );
@@ -395,12 +543,20 @@ export function DashboardOverview() {
     .at(-1);
 
   return (
-    <main className="mx-auto max-w-6xl px-6 py-8">
+    <main id="main-content" className="mx-auto max-w-6xl px-6 py-8">
       <StatusHeader
         anyAlarm={activeAlarms.length > 0}
         streamState={streamState}
         activeDevices={activeDevices}
         lastUpdated={lastUpdated}
+        onlineCount={onlineCount}
+        staleCount={staleCount}
+        offlineCount={offlineCount}
+        activeAlarmCount={activeAlarms.length}
+        unackAlarmCount={unacknowledgedAlarms.length}
+        selectedDeviceId={selectedDeviceId}
+        soundEnabled={soundEnabled}
+        onToggleSound={handleToggleSound}
       />
 
       <AlertBanner
@@ -419,8 +575,16 @@ export function DashboardOverview() {
         devices={devices}
         selectedDeviceId={selectedDeviceId}
         onSelectDevice={setSelectedDeviceId}
+        alarmCountByDevice={alarmCountByDevice}
         nowMs={nowMs}
       />
+
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          Live Sensor Telemetry
+          {selectedDeviceId ? ` — ${selectedDeviceId}` : ""}
+        </h2>
+      </div>
 
       <section className="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {visibleSensorTypes.map((type) => {
@@ -432,8 +596,11 @@ export function DashboardOverview() {
               key={type}
               sensorType={type}
               reading={reading}
+              history={history[type] ?? []}
               thresholdRule={thresholdRule}
               isDeviceOverride={Boolean(devRule)}
+              nodeCount={nodeCountBySensor[type] ?? 0}
+              alarmNodeCount={alarmNodeCountBySensor[type] ?? 0}
               nowMs={nowMs}
             />
           );
@@ -449,8 +616,9 @@ export function DashboardOverview() {
             <button
               key={w.key}
               type="button"
+              aria-pressed={historyWindow === w.key}
               onClick={() => setHistoryWindow(w.key)}
-              className={`rounded border px-2.5 py-1 text-[11px] font-medium transition ${
+              className={`min-h-[28px] rounded border px-2.5 py-1 text-[11px] font-medium transition ${
                 historyWindow === w.key
                   ? "border-status-ok/50 bg-status-ok/15 text-status-ok"
                   : "border-panel-border text-slate-400 hover:text-slate-200"

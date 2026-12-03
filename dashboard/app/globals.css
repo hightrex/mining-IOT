@@ -2,6 +2,58 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  color-scheme: dark;
+  accent-color: #3ecf8e;
+  scrollbar-color: #475569 #171d21;
+}
+
+::selection {
+  background-color: rgba(62, 207, 142, 0.28);
+  color: #f8fafc;
+}
+
 body {
   @apply bg-panel-bg text-slate-100;
+}
+
+:focus-visible {
+  outline: 2px solid #3ecf8e;
+  outline-offset: 2px;
+}
+
+.table-wrapper {
+  overflow: auto;
+  container-type: inline-size;
+}
+
+.data-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.data-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background-color: #171d21;
+}
+
+.op-tab {
+  position: relative;
+}
+
+.op-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0.5rem;
+  inset-block-end: 0;
+  height: 2px;
+  border-radius: 9999px;
+  background-color: currentColor;
+}
+
+input:user-invalid,
+select:user-invalid {
+  border-color: #e5484d;
 }
